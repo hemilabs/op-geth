@@ -138,6 +138,10 @@ type Ethereum struct {
 
 	shutdownTracker *shutdowncheck.ShutdownTracker // Tracks if and when the node has shutdown ungracefully
 
+	// btcBackfill walks L2 history and fetches any referenced BTC blocks missing from the TBC full node.
+	// Nil unless hVM is enabled.
+	btcBackfill *btcBackfiller
+
 	// OP-Stack additions
 	seqRPCService        *rpc.Client
 	historicalRPCService *rpc.Client
@@ -496,6 +500,15 @@ func New(stack *node.Node, config *ethconfig.Config, ctx context.Context) (*Ethe
 
 	eth.dropper = newDropper(eth.p2pServer.MaxDialedConns(), eth.p2pServer.MaxInboundConns())
 
+	if config.HvmEnabled {
+		eth.btcBackfill = newBtcBackfiller(
+			blockchainBackfillView{bc: eth.blockchain},
+			func() bool { return vm.TBCFullNode != nil && eth.handler.peers.len() > 0 },
+			vm.BlockAvailableByCommonHash,
+			eth.requestBtcHashesFromAllPeers,
+		)
+	}
+
 	eth.miner = miner.New(eth, config.Miner, eth.engine)
 	eth.miner.SetExtra(makeExtraData(config.Miner.ExtraData))
 	eth.miner.SetPrioAddresses(config.TxPool.Locals)
@@ -556,9 +569,19 @@ func (e *Ethereum) SendRequestForHashToAllPeers(hash common.Hash) {
 	}()
 	log.Trace("BTC block not found in TBC, making peer requests for block", "hash", hash)
 
+	e.requestBtcHashesFromAllPeers([]common.Hash{hash})
+}
+
+// requestBtcHashesFromAllPeers requests the given BTC blocks from every connected peer, in chunks no larger
+// than a peer will serve in one response. Best-effort: send errors are logged, not returned.
+func (e *Ethereum) requestBtcHashesFromAllPeers(hashes []common.Hash) {
 	for _, peer := range e.handler.peers.all() {
-		if err := peer.RequestBtcBlocks([]common.Hash{hash}); err != nil {
-			log.Error("Failed to request BTC block from peer", "peer", peer.ID(), "hash", hash, "err", err)
+		for start := 0; start < len(hashes); start += btcRequestChunk {
+			end := min(start+btcRequestChunk, len(hashes))
+			if err := peer.RequestBtcBlocks(hashes[start:end]); err != nil {
+				log.Error("Failed to request BTC blocks from peer", "peer", peer.ID(), "count", end-start, "first", hashes[start], "err", err)
+				break
+			}
 		}
 	}
 }
@@ -675,6 +698,10 @@ func (s *Ethereum) Start() error {
 	// start log indexer
 	s.filterMaps.Start()
 	go s.updateFilterMapsHeads()
+
+	if s.btcBackfill != nil {
+		s.btcBackfill.start()
+	}
 	return nil
 }
 
@@ -792,6 +819,11 @@ func (s *Ethereum) setupDiscovery() error {
 // Stop implements node.Lifecycle, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	// Stop the BTC backfiller before the peer set it requests through is torn down.
+	if s.btcBackfill != nil {
+		s.btcBackfill.stop()
+	}
+
 	// Stop all the peer-related stuff first.
 	s.discmix.Close()
 	s.dropper.Stop()
