@@ -70,12 +70,12 @@ func (c *fakeBackfillChain) canonicalHash(n uint64) common.Hash {
 	return h
 }
 
-func (c *fakeBackfillChain) btcRefs(n uint64) ([]common.Hash, bool, error) {
+func (c *fakeBackfillChain) btcRefs(n uint64) ([]common.Hash, error) {
 	c.reads[n]++
 	if err := c.errs[n]; err != nil {
-		return nil, true, err
+		return nil, err
 	}
-	return c.refs[n], true, nil
+	return c.refs[n], nil
 }
 
 func btcHash(i int) common.Hash {
@@ -138,6 +138,14 @@ func (h *backfillHarness) expect(t *testing.T, want uint64) {
 	}
 }
 
+// tick runs one backfill round and fails the test if it returns an error.
+func (h *backfillHarness) tick(t *testing.T) {
+	t.Helper()
+	if err := h.b.tick(); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+}
+
 // fill gives every L2 block in [1, head] one BTC ref, all present.
 func (h *backfillHarness) fill() {
 	for i := uint64(1); i <= h.chain.head; i++ {
@@ -151,16 +159,16 @@ func TestBtcBackfillAllAvailableAdvances(t *testing.T) {
 	h := newBackfillHarness(fin+100, fin)
 	h.fill()
 
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, btcBackfillBlocksPerTick)
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, fin)
 	if len(h.requested) != 0 {
 		t.Fatalf("unexpected requests: %v", h.requested)
 	}
 
 	// Further ticks never rescan below lastBTCConfirmedL2Block or past finalized.
-	h.b.tick()
+	h.tick(t)
 	for n, c := range h.chain.reads {
 		if c != 1 {
 			t.Fatalf("L2 block %d read %d times, want 1", n, c)
@@ -172,7 +180,7 @@ func TestBtcBackfillAllAvailableAdvances(t *testing.T) {
 
 	// Newly finalized blocks are picked up.
 	h.setFinalized(fin + 10)
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, fin+10)
 }
 
@@ -184,14 +192,14 @@ func TestBtcBackfillMissingHoldsProgress(t *testing.T) {
 	h.have[second] = false
 
 	// Stops at the first missing block and requests only it.
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 39)
 	if len(h.requested) != 1 || h.requested[0] != first {
 		t.Fatalf("requested %v, want [%x]", h.requested, first)
 	}
 
 	// Still missing: re-requested on the next tick, progress unchanged, nothing below rescanned.
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 39)
 	if len(h.requested) != 2 || h.requested[1] != first {
 		t.Fatalf("requested=%v", h.requested)
@@ -202,7 +210,7 @@ func TestBtcBackfillMissingHoldsProgress(t *testing.T) {
 
 	// Arrives: advance to the next missing block.
 	h.have[first] = true
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 69)
 	if h.requested[len(h.requested)-1] != second {
 		t.Fatalf("last requested=%x, want %x", h.requested[len(h.requested)-1], second)
@@ -210,7 +218,7 @@ func TestBtcBackfillMissingHoldsProgress(t *testing.T) {
 
 	// All present: run to finalized.
 	h.have[second] = true
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 }
 
@@ -222,7 +230,7 @@ func TestBtcBackfillMultipleRefsInOneBlock(t *testing.T) {
 	h.have[a] = true
 
 	// Every missing ref of block 5 is requested in one round (deduplicated); block 6 is not reached.
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 4)
 	if want := []common.Hash{c, d}; !reflect.DeepEqual(h.requested, want) {
 		t.Fatalf("requested = %x, want %x", h.requested, want)
@@ -233,7 +241,7 @@ func TestBtcBackfillNeverPassesFinalized(t *testing.T) {
 	h := newBackfillHarness(500, 100)
 	h.fill()
 
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 	if _, ok := h.chain.reads[101]; ok {
 		t.Fatalf("scanned past finalized")
@@ -242,23 +250,23 @@ func TestBtcBackfillNeverPassesFinalized(t *testing.T) {
 	// Defensive: if head were ever below finalized, the scan stops at head.
 	h2 := newBackfillHarness(50, 100)
 	h2.fill()
-	h2.b.tick()
+	h2.tick(t)
 	h2.expect(t, 50)
 
 	h.setFinalized(150)
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 150)
 }
 
 func TestBtcBackfillFinalizedMovesBackClamps(t *testing.T) {
 	h := newBackfillHarness(200, 100)
 	h.fill()
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 
 	// Finalized rewinds (e.g. SetHead): clamp down and persist, without scanning past the new finalized.
 	h.setFinalized(60)
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 60)
 	if h.chain.reads[61] != 1 {
 		t.Fatalf("scanned past finalized after clamp: reads[61]=%d", h.chain.reads[61])
@@ -268,7 +276,7 @@ func TestBtcBackfillFinalizedMovesBackClamps(t *testing.T) {
 	reorged := btcHash(999)
 	h.chain.refs[70] = []common.Hash{reorged}
 	h.setFinalized(100)
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 69)
 	if len(h.requested) != 1 || h.requested[0] != reorged {
 		t.Fatalf("requested %v, want [%x]", h.requested, reorged)
@@ -282,7 +290,7 @@ func TestBtcBackfillNoFinalizedIsNoop(t *testing.T) {
 	h := newBackfillHarness(200, 0)
 	h.chain.finalized = nil
 	h.fill()
-	h.b.tick()
+	h.tick(t)
 	if h.b.currentLastBTCConfirmedL2Block() != 0 || len(h.requested) != 0 || len(h.chain.reads) != 0 {
 		t.Fatalf("tick without finalized did work: last=%d requests=%d reads=%d",
 			h.b.currentLastBTCConfirmedL2Block(), len(h.requested), len(h.chain.reads))
@@ -296,7 +304,7 @@ func TestBtcBackfillPersistsAcrossRestart(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	h := newBackfillHarnessWithDB(db, 200, 100)
 	h.fill()
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 
 	// "Restart": a new backfiller over the same database resumes from the stored value.
@@ -305,7 +313,7 @@ func TestBtcBackfillPersistsAcrossRestart(t *testing.T) {
 	if got := h2.b.currentLastBTCConfirmedL2Block(); got != 100 {
 		t.Fatalf("lastBTCConfirmedL2Block after restart = %d, want 100", got)
 	}
-	h2.b.tick()
+	h2.tick(t)
 	h2.expect(t, 150)
 	for n := range h2.chain.reads {
 		if n <= 100 {
@@ -322,7 +330,7 @@ func TestBtcBackfillStoredAboveFinalizedClamped(t *testing.T) {
 	if got := h.b.currentLastBTCConfirmedL2Block(); got != 500 {
 		t.Fatalf("loaded lastBTCConfirmedL2Block = %d, want 500", got)
 	}
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 	if len(h.chain.reads) != 0 {
 		t.Fatalf("unexpected reads after clamp: %v", h.chain.reads)
@@ -333,7 +341,7 @@ func TestBtcBackfillDisabledIsNoop(t *testing.T) {
 	h := newBackfillHarness(100, 100)
 	h.chain.refs[1] = []common.Hash{btcHash(1)}
 	h.enabled = false
-	h.b.tick()
+	h.tick(t)
 	if h.b.currentLastBTCConfirmedL2Block() != 0 || len(h.requested) != 0 || len(h.chain.reads) != 0 {
 		t.Fatalf("disabled tick did work: last=%d requests=%d reads=%d",
 			h.b.currentLastBTCConfirmedL2Block(), len(h.requested), len(h.chain.reads))
@@ -398,14 +406,17 @@ func TestBtcHashesReferencedByBlock(t *testing.T) {
 	}
 }
 
-// An L2 block whose BTC references cannot be read halts progress just below it, and it is retried (not
-// skipped) on later rounds until it can be read.
+// An L2 block whose BTC references cannot be read makes tick return the error, with progress persisted
+// just below that block; it is retried (not skipped) on later rounds until it can be read.
 func TestBtcBackfillRefsErrorHoldsProgress(t *testing.T) {
 	h := newBackfillHarness(200, 100)
 	h.fill()
-	h.chain.errs[40] = errors.New("undecodable BtcAttr data")
+	refsErr := errors.New("undecodable BtcAttr data")
+	h.chain.errs[40] = refsErr
 
-	h.b.tick()
+	if err := h.b.tick(); !errors.Is(err, refsErr) {
+		t.Fatalf("tick error = %v, want %v", err, refsErr)
+	}
 	h.expect(t, 39)
 	if len(h.requested) != 0 {
 		t.Fatalf("unexpected requests: %v", h.requested)
@@ -414,14 +425,16 @@ func TestBtcBackfillRefsErrorHoldsProgress(t *testing.T) {
 		t.Fatalf("scanned past the block with the error")
 	}
 
-	h.b.tick()
+	if err := h.b.tick(); !errors.Is(err, refsErr) {
+		t.Fatalf("tick error on retry = %v, want %v", err, refsErr)
+	}
 	h.expect(t, 39)
 	if h.chain.reads[40] != 2 {
 		t.Fatalf("block with the error not retried: reads[40]=%d", h.chain.reads[40])
 	}
 
 	delete(h.chain.errs, 40)
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 }
 
@@ -430,14 +443,14 @@ func TestBtcBackfillRefsErrorHoldsProgress(t *testing.T) {
 func TestBtcBackfillReadsProgressFromDB(t *testing.T) {
 	h := newBackfillHarness(200, 100)
 	h.fill()
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 
 	rawdb.WriteLastBTCConfirmedL2Block(h.db, 50)
 	if got := h.b.currentLastBTCConfirmedL2Block(); got != 50 {
 		t.Fatalf("lastBTCConfirmedL2Block = %d, want 50 (read from db)", got)
 	}
-	h.b.tick()
+	h.tick(t)
 	h.expect(t, 100)
 	if h.chain.reads[51] != 2 || h.chain.reads[50] != 1 {
 		t.Fatalf("did not resume from db value: reads[50]=%d reads[51]=%d", h.chain.reads[50], h.chain.reads[51])

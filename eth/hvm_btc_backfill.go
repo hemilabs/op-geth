@@ -55,10 +55,10 @@ type btcBackfillChain interface {
 	finalizedNumber() (uint64, bool)
 	// canonicalHash returns the canonical hash at number (zero hash if unknown).
 	canonicalHash(number uint64) common.Hash
-	// btcRefs returns the BTC block hashes referenced by the canonical L2 block at number. ok=false means
-	// the block (or its body) is not available locally. err is non-nil if the block's BtcAttr data cannot
-	// be decoded.
-	btcRefs(number uint64) (hashes []common.Hash, ok bool, err error)
+	// btcRefs returns the BTC block hashes referenced by the canonical L2 block at number. It returns an
+	// error if the refs cannot be determined: the block (or its body) is not available locally, or its
+	// BtcAttr data cannot be decoded.
+	btcRefs(number uint64) (hashes []common.Hash, err error)
 }
 
 // blockchainBackfillView adapts *core.BlockChain to btcBackfillChain.
@@ -84,16 +84,12 @@ func (v blockchainBackfillView) canonicalHash(number uint64) common.Hash {
 	return v.bc.GetCanonicalHash(number)
 }
 
-func (v blockchainBackfillView) btcRefs(number uint64) ([]common.Hash, bool, error) {
+func (v blockchainBackfillView) btcRefs(number uint64) ([]common.Hash, error) {
 	block := v.bc.GetBlockByNumber(number)
 	if block == nil {
-		return nil, false, nil
+		return nil, fmt.Errorf("L2 block %d not available locally", number)
 	}
-	hashes, err := btcHashesReferencedByBlock(block)
-	if err != nil {
-		return nil, true, err
-	}
-	return hashes, true, nil
+	return btcHashesReferencedByBlock(block)
 }
 
 // btcHashesReferencedByBlock returns every BTC block hash referenced by block's BtcAttributesDeposited tx:
@@ -192,7 +188,11 @@ func (b *btcBackfiller) loop() {
 	for {
 		select {
 		case <-timer.C:
-			b.tick()
+			// The loop is the top of the call chain, so errors are logged here; the round is retried on
+			// the next tick.
+			if err := b.tick(); err != nil {
+				log.Error("hVM BTC backfill: round failed", "err", err)
+			}
 			timer.Reset(btcBackfillInterval)
 		case <-b.quit:
 			return
@@ -222,15 +222,16 @@ func (b *btcBackfiller) currentLastBTCConfirmedL2Block() uint64 {
 }
 
 // tick runs one backfill round: find the first L2 block with missing BTC blocks and request all of them.
-func (b *btcBackfiller) tick() {
+// If the scan fails, progress made before the failure is still persisted and the error is returned.
+func (b *btcBackfiller) tick() error {
 	if !b.enabled() {
-		return
+		return nil
 	}
 
 	fin, ok := b.chain.finalizedNumber()
 	if !ok {
 		log.Debug("hVM BTC backfill: no finalized L2 block yet, skipping round")
-		return
+		return nil
 	}
 
 	// Read, advance and write back lastBTCConfirmedL2Block under dbMu so the update is atomic.
@@ -241,18 +242,23 @@ func (b *btcBackfiller) tick() {
 		log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block above finalized, clamping", "from", last, "to", fin)
 		last = fin
 	}
-	last, missing := b.getNextMissingBtcBlocks(last, fin)
+	last, missing, err := b.getNextMissingBtcBlocks(last, fin)
 	if last != stored {
 		b.writeLastBTCConfirmedL2Block(last)
 	}
 	b.dbMu.Unlock()
 
+	if err != nil {
+		return fmt.Errorf("scan from lastBTCConfirmedL2Block %d: %w", last, err)
+	}
+
 	// Peer sends happen outside the lock. The missing hashes were logged by getNextMissingBtcBlocks.
 	if len(missing) > 0 {
 		b.request(missing)
-		return
+		return nil
 	}
 	log.Debug("hVM BTC backfill: no missing BTC blocks", "lastBTCConfirmedL2Block", last, "finalized", fin)
+	return nil
 }
 
 // getNextMissingBtcBlocks scans forward from last+1, advancing over every L2 block whose referenced BTC
@@ -261,28 +267,24 @@ func (b *btcBackfiller) tick() {
 // (nil if none). The scan never goes past the finalized block fin (or the head, if lower) and reads at most
 // btcBackfillBlocksPerTick L2 blocks per call. It does not touch the database; the caller persists the
 // returned value.
-func (b *btcBackfiller) getNextMissingBtcBlocks(last, fin uint64) (uint64, []common.Hash) {
+//
+// If the BTC refs of an L2 block cannot be read, it returns an error along with the progress made up to
+// the block just below it: that block cannot be marked confirmed and is retried next round.
+func (b *btcBackfiller) getNextMissingBtcBlocks(last, fin uint64) (uint64, []common.Hash, error) {
 	limit := min(fin, b.chain.headNumber())
 
 	for scanned := 0; last < limit && scanned < btcBackfillBlocksPerTick; scanned++ {
 		select {
 		case <-b.quit:
-			return last, nil
+			return last, nil, nil
 		default:
 		}
 		next := last + 1
 		nextHash := b.chain.canonicalHash(next)
 		log.Trace("hVM BTC backfill: checking L2 block for BTC blocks", "number", next, "hash", nextHash)
-		refs, ok, err := b.chain.btcRefs(next)
+		refs, err := b.chain.btcRefs(next)
 		if err != nil {
-			// The block's BTC references are unknown, so it cannot be marked confirmed. Stop here without
-			// advancing; the block is retried next round.
-			log.Error("hVM BTC backfill: unable to read BTC references of L2 block", "number", next, "hash", nextHash, "err", err)
-			return last, nil
-		}
-		if !ok {
-			// Body unavailable (e.g. history pruned): nothing to learn from this block.
-			log.Debug("hVM BTC backfill: L2 block body unavailable, skipping", "number", next)
+			return last, nil, fmt.Errorf("read BTC refs of L2 block %d (%s): %w", next, nextHash, err)
 		}
 		var missing []common.Hash
 		seen := make(map[common.Hash]struct{}, len(refs))
@@ -298,9 +300,9 @@ func (b *btcBackfiller) getNextMissingBtcBlocks(last, fin uint64) (uint64, []com
 		if len(missing) > 0 {
 			log.Info("hVM BTC backfill: L2 block references missing BTC blocks, fetching from peers",
 				"l2Number", next, "l2Hash", nextHash, "count", len(missing), "missing", missing)
-			return last, missing
+			return last, missing, nil
 		}
 		last = next
 	}
-	return last, nil
+	return last, nil, nil
 }
