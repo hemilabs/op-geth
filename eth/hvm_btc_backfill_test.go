@@ -19,6 +19,7 @@ package eth
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ type fakeBackfillChain struct {
 	finalized *uint64
 	hashes    map[uint64]common.Hash   // canonical hash overrides; default derived from number
 	refs      map[uint64][]common.Hash // BTC refs per L2 block
+	errs      map[uint64]error         // btcRefs error per L2 block
 	reads     map[uint64]int           // btcRefs call count per L2 block
 }
 
@@ -45,6 +47,7 @@ func newFakeBackfillChain(head uint64) *fakeBackfillChain {
 		head:   head,
 		hashes: make(map[uint64]common.Hash),
 		refs:   make(map[uint64][]common.Hash),
+		errs:   make(map[uint64]error),
 		reads:  make(map[uint64]int),
 	}
 }
@@ -67,9 +70,12 @@ func (c *fakeBackfillChain) canonicalHash(n uint64) common.Hash {
 	return h
 }
 
-func (c *fakeBackfillChain) btcRefs(n uint64) ([]common.Hash, bool) {
+func (c *fakeBackfillChain) btcRefs(n uint64) ([]common.Hash, bool, error) {
 	c.reads[n]++
-	return c.refs[n], true
+	if err := c.errs[n]; err != nil {
+		return nil, true, err
+	}
+	return c.refs[n], true, nil
 }
 
 func btcHash(i int) common.Hash {
@@ -339,8 +345,8 @@ func TestBtcHashesReferencedByBlock(t *testing.T) {
 	plain := types.NewBlockWithHeader(&types.Header{}).WithBody(types.Body{
 		Transactions: []*types.Transaction{types.NewTx(&types.LegacyTx{Nonce: 1})},
 	})
-	if got := btcHashesReferencedByBlock(plain); got != nil {
-		t.Fatalf("block without BtcAttr tx returned %v", got)
+	if got, err := btcHashesReferencedByBlock(plain); err != nil || got != nil {
+		t.Fatalf("block without BtcAttr tx returned %v, %v", got, err)
 	}
 
 	// BtcAttr tx with a canonical tip and two headers.
@@ -367,7 +373,10 @@ func TestBtcHashesReferencedByBlock(t *testing.T) {
 	block := types.NewBlockWithHeader(&types.Header{}).WithBody(types.Body{
 		Transactions: []*types.Transaction{types.NewTx(&types.BtcAttributesDepositedTx{Data: encoded})},
 	})
-	got := btcHashesReferencedByBlock(block)
+	got, err := btcHashesReferencedByBlock(block)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d hashes, want %d", len(got), len(want))
 	}
@@ -376,6 +385,44 @@ func TestBtcHashesReferencedByBlock(t *testing.T) {
 			t.Fatalf("hash %d = %x, want %x", i, got[i], want[i])
 		}
 	}
+
+	// Undecodable BtcAttr data (two BtcAttr txs in one block) returns an error.
+	bad := types.NewBlockWithHeader(&types.Header{}).WithBody(types.Body{
+		Transactions: []*types.Transaction{
+			types.NewTx(&types.BtcAttributesDepositedTx{Data: encoded}),
+			types.NewTx(&types.BtcAttributesDepositedTx{Data: encoded}),
+		},
+	})
+	if got, err := btcHashesReferencedByBlock(bad); err == nil {
+		t.Fatalf("undecodable BtcAttr data returned %v, want error", got)
+	}
+}
+
+// An L2 block whose BTC references cannot be read halts progress just below it, and it is retried (not
+// skipped) on later rounds until it can be read.
+func TestBtcBackfillRefsErrorHoldsProgress(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.chain.errs[40] = errors.New("undecodable BtcAttr data")
+
+	h.b.tick()
+	h.expect(t, 39)
+	if len(h.requested) != 0 {
+		t.Fatalf("unexpected requests: %v", h.requested)
+	}
+	if _, ok := h.chain.reads[41]; ok {
+		t.Fatalf("scanned past the block with the error")
+	}
+
+	h.b.tick()
+	h.expect(t, 39)
+	if h.chain.reads[40] != 2 {
+		t.Fatalf("block with the error not retried: reads[40]=%d", h.chain.reads[40])
+	}
+
+	delete(h.chain.errs, 40)
+	h.b.tick()
+	h.expect(t, 100)
 }
 
 // The backfiller keeps no in-memory copy of lastBTCConfirmedL2Block: a value written to the database

@@ -18,6 +18,7 @@ package eth
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 	"time"
 
@@ -55,8 +56,9 @@ type btcBackfillChain interface {
 	// canonicalHash returns the canonical hash at number (zero hash if unknown).
 	canonicalHash(number uint64) common.Hash
 	// btcRefs returns the BTC block hashes referenced by the canonical L2 block at number. ok=false means
-	// the block (or its body) is not available locally.
-	btcRefs(number uint64) (hashes []common.Hash, ok bool)
+	// the block (or its body) is not available locally. err is non-nil if the block's BtcAttr data cannot
+	// be decoded.
+	btcRefs(number uint64) (hashes []common.Hash, ok bool, err error)
 }
 
 // blockchainBackfillView adapts *core.BlockChain to btcBackfillChain.
@@ -82,38 +84,41 @@ func (v blockchainBackfillView) canonicalHash(number uint64) common.Hash {
 	return v.bc.GetCanonicalHash(number)
 }
 
-func (v blockchainBackfillView) btcRefs(number uint64) ([]common.Hash, bool) {
+func (v blockchainBackfillView) btcRefs(number uint64) ([]common.Hash, bool, error) {
 	block := v.bc.GetBlockByNumber(number)
 	if block == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return btcHashesReferencedByBlock(block), true
+	hashes, err := btcHashesReferencedByBlock(block)
+	if err != nil {
+		return nil, true, err
+	}
+	return hashes, true, nil
 }
 
 // btcHashesReferencedByBlock returns every BTC block hash referenced by block's BtcAttributesDeposited tx:
 // the canonical tip plus the hash of each carried header. Mirrors the extraction the engine API performs
-// on forkchoice updates (eth/catalyst/api.go). A block without a BtcAttr tx (or with an undecodable one)
-// yields nil.
-func btcHashesReferencedByBlock(block *types.Block) []common.Hash {
+// on forkchoice updates (eth/catalyst/api.go). A block without a BtcAttr tx yields nil. An error is returned
+// if the BtcAttr data or any carried header cannot be decoded.
+func btcHashesReferencedByBlock(block *types.Block) ([]common.Hash, error) {
 	data, err := block.Transactions().ExtractBtcAttrData()
 	if err != nil {
-		log.Warn("hVM BTC backfill: unable to decode BtcAttr data", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
-		return nil
+		return nil, fmt.Errorf("decode BtcAttr data in L2 block %d (%s): %w", block.NumberU64(), block.Hash(), err)
 	}
 	if data == nil {
-		return nil
+		return nil, nil
 	}
 	hashes := make([]common.Hash, 0, 1+len(data.Headers))
 	hashes = append(hashes, common.Hash(data.CanonicalTip))
-	for _, headerBytes := range data.Headers {
+	for i, headerBytes := range data.Headers {
 		var header wire.BlockHeader
 		if err := header.Deserialize(bytes.NewReader(headerBytes[:])); err != nil {
-			log.Warn("hVM BTC backfill: unable to decode BTC header in BtcAttr data", "number", block.NumberU64(), "err", err)
-			continue
+			return nil, fmt.Errorf("decode BTC header %d in BtcAttr data of L2 block %d (%s): %w",
+				i, block.NumberU64(), block.Hash(), err)
 		}
 		hashes = append(hashes, common.Hash(header.BlockHash()))
 	}
-	return hashes
+	return hashes, nil
 }
 
 // btcBackfiller periodically walks the canonical L2 chain from low to high, looking at every BTC block hash
@@ -268,7 +273,13 @@ func (b *btcBackfiller) getNextMissingBtcBlocks(last, fin uint64) (uint64, []com
 		next := last + 1
 		nextHash := b.chain.canonicalHash(next)
 		log.Trace("hVM BTC backfill: checking L2 block for BTC blocks", "number", next, "hash", nextHash)
-		refs, ok := b.chain.btcRefs(next)
+		refs, ok, err := b.chain.btcRefs(next)
+		if err != nil {
+			// The block's BTC references are unknown, so it cannot be marked confirmed. Stop here without
+			// advancing; the block is retried next round.
+			log.Error("hVM BTC backfill: unable to read BTC references of L2 block", "number", next, "hash", nextHash, "err", err)
+			return last, nil
+		}
 		if !ok {
 			// Body unavailable (e.g. history pruned): nothing to learn from this block.
 			log.Debug("hVM BTC backfill: L2 block body unavailable, skipping", "number", next)
