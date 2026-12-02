@@ -568,6 +568,11 @@ func handleBTCBlocks(backend Backend, msg Decoder, peer *Peer) error {
 		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
 	}
 
+	// Mark the request answered, as every other tracked request/response pair does: RequestBtcBlocks tracks
+	// each request it sends, and a tracked request that is never fulfilled stays in the tracker until its
+	// timeout and is counted as lost. (An unsolicited response is simply counted as stale.)
+	requestTracker.Fulfil(peer.id, peer.version, BtcBlocksMsg, res.RequestId)
+
 	log.Debug("Peer BTC Blocks packet info", "len", len(res.BTCBlocksResponse))
 
 	// Hard per-message header cap. The inbound loop is otherwise bounded only by maxMessageSize
@@ -699,9 +704,10 @@ func handleBTCBlocks(backend Backend, msg Decoder, peer *Peer) error {
 
 		insert, err := vm.TBCFullNode.BlockInsert(vm.MainCtx, &msgBlock)
 		if err != nil {
-			// Note: if there is a race condition which inserts the block from elsewhere (either TBC peers or other geth peers)
-			// between the FullBlockAvailable call and this insert, it will produce an insert error (database.DuplicateError)
-			// but that is harmless and will be printed below.
+			// Note: a concurrent insert of the same block from elsewhere (TBC's own peers or other geth peers)
+			// between the FullBlockAvailable call and this insert is NOT an error: TBC keeps the copy it has
+			// and returns normally. An error here, including database.DuplicateError (which this TBC version
+			// returns when its existence lookup itself fails), is a real store problem.
 			log.Error("Unable to add BTC block to TBC", "badIndex", i, "block", hash.String(), "err", err)
 			continue
 		}

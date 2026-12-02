@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
@@ -1371,4 +1373,57 @@ func TestServeBTCBlocksReplyStaysUnderMaxMessageSize(t *testing.T) {
 	require.Less(t, len(enc), int(maxMessageSize),
 		"assembled BtcBlocks reply (%d blocks, %d bytes) must stay under maxMessageSize (%d)",
 		len(response), len(enc), maxMessageSize)
+}
+
+// recordingHandler is a slog.Handler that keeps every record it is given.
+type recordingHandler struct {
+	mu   sync.Mutex
+	recs []slog.Record
+}
+
+func (h *recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.recs = append(h.recs, r)
+	return nil
+}
+func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestBtcBlockInsertErrorIsLoggedAtError: a failed BlockInsert is logged at Error. The insert is made to fail
+// with a block whose parent header TBC does not know: it passes the proof-of-work check, the contextual
+// difficulty check is skipped, its header insert fails, and BlockInsert then fails on the missing header.
+func TestBtcBlockInsertErrorIsLoggedAtError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TBC full-node integration test; skipped in -short")
+	}
+	ctx := setupLocalnetFullNode(t)
+	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
+	unknownParent := genesis
+	unknownParent.Nonce ^= 0x5a5a5a5a // a header TBC has never seen
+
+	body := merkleTestBody(0x51)
+	blk := mineRegtestChild(t, &unknownParent, merkleBodyRoot(body), body)
+
+	rec := &recordingHandler{}
+	orig := log.Root()
+	log.SetDefault(log.NewLogger(rec))
+	defer log.SetDefault(orig)
+	driveOneBlock(t, blk)
+	log.SetDefault(orig)
+
+	avail, err := vm.TBCFullNode.FullBlockAvailable(ctx, blk.Header.BlockHash())
+	require.True(t, err != nil || !avail, "the block must not have been stored")
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	found := false
+	for _, r := range rec.recs {
+		if r.Message == "Unable to add BTC block to TBC" {
+			found = true
+			require.Equal(t, log.LevelError, r.Level, "an insert failure must be logged at Error")
+		}
+	}
+	require.True(t, found, "an insert failure must be logged")
 }
