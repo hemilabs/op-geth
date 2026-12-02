@@ -984,6 +984,27 @@ func TestHeadersRLPStorage(t *testing.T) {
 	checkSequence(1, 2)    // Genesis + block 1
 }
 
+// Tests storage and retrieval of the hVM BTC backfill scan-state blob.
+func TestBTCBackfillScanStateStorage(t *testing.T) {
+	db := NewMemoryDatabase()
+	if got := ReadBTCBackfillScanState(db); len(got) != 0 {
+		t.Fatalf("unexpected value in empty db: %x", got)
+	}
+	want := []byte{0xc3, 0x01, 0x02, 0x03}
+	WriteBTCBackfillScanState(db, want)
+	if got := ReadBTCBackfillScanState(db); !bytes.Equal(got, want) {
+		t.Fatalf("read %x, want %x", got, want)
+	}
+	// It is a known metadata key, so database inspection does not report it as unaccounted.
+	found := false
+	for _, k := range knownMetadataKeys {
+		found = found || bytes.Equal(k, btcBackfillScanStateKey)
+	}
+	if !found {
+		t.Fatal("btcBackfillScanStateKey missing from knownMetadataKeys")
+	}
+}
+
 // Tests storage and retrieval of the last BTC-confirmed L2 block (hVM BTC backfill progress).
 func TestLastBTCConfirmedL2BlockStorage(t *testing.T) {
 	db := NewMemoryDatabase()
