@@ -69,6 +69,10 @@ const (
 	maxBtcBlocksServe = 32
 )
 
+// MaxBtcBlocksServe is the exported view of the per-response BTC-block serve cap, so that a test can assert
+// the request-side chunk size (the eth package's btcRequestChunk) matches it.
+const MaxBtcBlocksServe = maxBtcBlocksServe
+
 // Handler is a callback to invoke from an outside runner after the boilerplate
 // exchanges have passed.
 type Handler func(peer *Peer) error

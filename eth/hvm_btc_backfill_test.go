@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math/big"
 	"reflect"
 	"testing"
 	"time"
@@ -29,7 +30,11 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	ethproto "github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/p2p"
+	"github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/params"
 )
 
 // fakeBackfillChain is an in-memory btcBackfillChain.
@@ -40,6 +45,8 @@ type fakeBackfillChain struct {
 	refs      map[uint64][]common.Hash // BTC refs per L2 block
 	errs      map[uint64]error         // btcRefs error per L2 block
 	reads     map[uint64]int           // btcRefs call count per L2 block
+	onBtcRefs func(n uint64)           // optional hook invoked inside btcRefs (e.g. to panic or close quit)
+	onHead    func()                   // optional hook invoked inside headNumber (e.g. to panic)
 }
 
 func newFakeBackfillChain(head uint64) *fakeBackfillChain {
@@ -52,7 +59,12 @@ func newFakeBackfillChain(head uint64) *fakeBackfillChain {
 	}
 }
 
-func (c *fakeBackfillChain) headNumber() uint64 { return c.head }
+func (c *fakeBackfillChain) headNumber() uint64 {
+	if c.onHead != nil {
+		c.onHead()
+	}
+	return c.head
+}
 
 func (c *fakeBackfillChain) finalizedNumber() (uint64, bool) {
 	if c.finalized == nil {
@@ -72,6 +84,9 @@ func (c *fakeBackfillChain) canonicalHash(n uint64) common.Hash {
 
 func (c *fakeBackfillChain) btcRefs(n uint64) ([]common.Hash, error) {
 	c.reads[n]++
+	if c.onBtcRefs != nil {
+		c.onBtcRefs(n)
+	}
 	if err := c.errs[n]; err != nil {
 		return nil, err
 	}
@@ -90,6 +105,7 @@ type backfillHarness struct {
 	chain     *fakeBackfillChain
 	have      map[common.Hash]bool
 	requested []common.Hash
+	lastDone  <-chan struct{} // the done channel of the most recent request
 	enabled   bool
 	b         *btcBackfiller
 }
@@ -112,7 +128,10 @@ func newBackfillHarnessWithDB(db ethdb.KeyValueStore, head, finalized uint64) *b
 	h.b = newBtcBackfiller(db, h.chain,
 		func() bool { return h.enabled },
 		func(x common.Hash) bool { return h.have[x] },
-		func(xs []common.Hash) { h.requested = append(h.requested, xs...) },
+		func(xs []common.Hash, done <-chan struct{}) {
+			h.requested = append(h.requested, xs...)
+			h.lastDone = done
+		},
 	)
 	return h
 }
@@ -361,8 +380,7 @@ func TestBtcHashesReferencedByBlock(t *testing.T) {
 	var data types.BtcAttributesDepositData
 	tip := btcHash(7)
 	copy(data.CanonicalTip[:], tip[:])
-	var want []common.Hash
-	want = append(want, tip)
+	var want []common.Hash // carried headers in order, then the tip: parents are requested before children
 	for i := uint32(0); i < 2; i++ {
 		hdr := wire.BlockHeader{Version: 1, Nonce: i, Timestamp: time.Unix(1600000000+int64(i), 0)}
 		var buf bytes.Buffer
@@ -374,6 +392,7 @@ func TestBtcHashesReferencedByBlock(t *testing.T) {
 		data.Headers = append(data.Headers, raw)
 		want = append(want, common.Hash(hdr.BlockHash()))
 	}
+	want = append(want, tip)
 	encoded, err := data.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
@@ -454,5 +473,349 @@ func TestBtcBackfillReadsProgressFromDB(t *testing.T) {
 	h.expect(t, 100)
 	if h.chain.reads[51] != 2 || h.chain.reads[50] != 1 {
 		t.Fatalf("did not resume from db value: reads[50]=%d reads[51]=%d", h.chain.reads[50], h.chain.reads[51])
+	}
+}
+
+// A zero BTC hash (e.g. an unset CanonicalTip) is never a real block and can never become available: it
+// must not be requested, and it must not hold the scan at that L2 block forever.
+func TestBtcBackfillSkipsZeroHash(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	real := btcHash(9000)
+	h.chain.refs[5] = []common.Hash{{}, real} // zero hash alongside a real missing one
+
+	h.tick(t)
+	h.expect(t, 4)
+	if len(h.requested) != 1 || h.requested[0] != real {
+		t.Fatalf("requested %v, want only [%x]", h.requested, real)
+	}
+
+	h.chain.refs[5] = []common.Hash{{}} // only the zero hash: nothing is missing
+	h.tick(t)
+	h.expect(t, 100)
+}
+
+// A panic in a round is returned as the round's error instead of crashing the process, releases the lock,
+// and loses nothing: the next round resumes from the stored progress.
+func TestBtcBackfillTickRecoversFromPanic(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.chain.onBtcRefs = func(n uint64) {
+		if n == 40 {
+			panic("store read failed")
+		}
+	}
+	if err := h.b.tick(); err == nil {
+		t.Fatal("tick returned nil for a round that panicked")
+	}
+	if !h.b.dbMu.TryLock() {
+		t.Fatal("lock still held after a recovered panic")
+	}
+	h.b.dbMu.Unlock()
+	h.expect(t, 39) // the blocks passed before the panic are kept, as for a read error
+
+	h.chain.onBtcRefs = nil
+	h.tick(t)
+	h.expect(t, 100)
+}
+
+// A panic in the round outside the scan of a block (here: reading the head, with the lock held) is recovered
+// too, and does not leave the lock held.
+func TestBtcBackfillTickRecoversFromPanicUnderLock(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.chain.onHead = func() { panic("head read failed") }
+	if err := h.b.tick(); err == nil {
+		t.Fatal("tick returned nil for a round that panicked")
+	}
+	if !h.b.dbMu.TryLock() {
+		t.Fatal("lock still held after a recovered panic")
+	}
+	h.b.dbMu.Unlock()
+
+	h.chain.onHead = nil
+	h.tick(t)
+	h.expect(t, 100)
+}
+
+// stop is idempotent, and works whether or not the loop was started.
+func TestBtcBackfillStopIdempotent(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.b.stop() // never started
+	h.b.stop()
+
+	h2 := newBackfillHarness(200, 100)
+	h2.b.start()
+	h2.b.stop()
+	h2.b.stop()
+}
+
+// The real loop runs a first round immediately and exits cleanly on stop.
+func TestBtcBackfillStartStopLifecycle(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.b.start()
+	deadline := time.Now().Add(5 * time.Second)
+	for h.b.currentLastBTCConfirmedL2Block() != 100 {
+		if time.Now().After(deadline) {
+			t.Fatalf("lastBTCConfirmedL2Block = %d after 5s, want 100", h.b.currentLastBTCConfirmedL2Block())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.b.stop()
+}
+
+// Shutdown interrupts a scan in progress; the progress made up to that point is kept.
+func TestBtcBackfillQuitInterruptsScan(t *testing.T) {
+	h := newBackfillHarness(2000, 1500)
+	h.fill()
+	h.chain.onBtcRefs = func(n uint64) {
+		if n == 300 {
+			h.b.stopOnce.Do(func() { close(h.b.quit) })
+		}
+	}
+	h.tick(t)
+	h.expect(t, 300)
+	if _, ok := h.chain.reads[302]; ok {
+		t.Fatal("scan continued after quit was closed")
+	}
+}
+
+// A stored value above the head is clamped down to the head, as it is to the finalized block: after an
+// unclean shutdown the head can be repaired to below the finalized block, and blocks above the head are not
+// known to be the ones that were scanned.
+func TestBtcBackfillStoredAboveHeadClamped(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	rawdb.WriteLastBTCConfirmedL2Block(db, 90)
+	h := newBackfillHarnessWithDB(db, 60, 100) // head 60 below finalized 100
+	h.fill()
+	h.tick(t)
+	h.expect(t, 60)
+
+	// The chain grows back past the old value: the blocks above 60 are scanned again.
+	h.chain.head = 200
+	h.fill()
+	h.tick(t)
+	h.expect(t, 100)
+	if h.chain.reads[61] != 1 || h.chain.reads[90] != 1 {
+		t.Fatalf("blocks above the repaired head were not rescanned: reads[61]=%d reads[90]=%d", h.chain.reads[61], h.chain.reads[90])
+	}
+}
+
+// The request chunk size must equal the serve-side per-response cap, or chunked requests would be silently
+// oversized or undersized.
+func TestBtcRequestChunkMatchesServeCap(t *testing.T) {
+	if btcRequestChunk != ethproto.MaxBtcBlocksServe {
+		t.Fatalf("btcRequestChunk (%d) must equal eth protocol MaxBtcBlocksServe (%d)", btcRequestChunk, ethproto.MaxBtcBlocksServe)
+	}
+}
+
+// The production chain view reads blocks from the database: a stored canonical block yields its refs, while
+// a height with no canonical hash, or a canonical header without a body, is an error (the scan must stop
+// there rather than pass a block it could not read).
+func TestBtcBackfillViewReadsRealDB(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	v := blockchainBackfillView{db: db}
+
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(7), Difficulty: big.NewInt(0)})
+	rawdb.WriteBlock(db, block)
+	rawdb.WriteCanonicalHash(db, block.Hash(), 7)
+	if refs, err := v.btcRefs(7); err != nil || len(refs) != 0 {
+		t.Fatalf("stored canonical block: refs=%v err=%v, want none/nil", refs, err)
+	}
+
+	headerOnly := &types.Header{Number: big.NewInt(8), ParentHash: block.Hash(), Difficulty: big.NewInt(0)}
+	rawdb.WriteHeader(db, headerOnly)
+	rawdb.WriteCanonicalHash(db, headerOnly.Hash(), 8)
+	if _, err := v.btcRefs(8); err == nil {
+		t.Fatal("canonical header without a body: want an error")
+	}
+
+	if _, err := v.btcRefs(9); err == nil {
+		t.Fatal("height with no canonical hash: want an error")
+	}
+}
+
+// A block from before hVM activation is passed without looking at its BtcAttributesDeposited data, which
+// block import never validated: here it is too short to decode, and the block's body is not read at all (a
+// pre-activation header without a body is passed too). The same content after activation is an error.
+func TestBtcBackfillViewIgnoresPreActivationBlocks(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	activation := uint64(1000)
+	v := blockchainBackfillView{db: db, config: &params.ChainConfig{Hvm0Time: &activation}}
+
+	bad := []*types.Transaction{
+		types.NewTx(&types.BtcAttributesDepositedTx{Data: []byte{0x01}}),
+		types.NewTx(&types.BtcAttributesDepositedTx{Data: []byte{0x02}}),
+	}
+	for number, time := range map[uint64]uint64{7: activation - 1, 8: activation} {
+		block := types.NewBlockWithHeader(&types.Header{Number: new(big.Int).SetUint64(number), Time: time, Difficulty: big.NewInt(0)}).
+			WithBody(types.Body{Transactions: bad})
+		rawdb.WriteBlock(db, block)
+		rawdb.WriteCanonicalHash(db, block.Hash(), number)
+	}
+	if refs, err := v.btcRefs(7); err != nil || len(refs) != 0 {
+		t.Fatalf("pre-activation block: refs=%v err=%v, want none/nil", refs, err)
+	}
+	if _, err := v.btcRefs(8); err == nil {
+		t.Fatal("undecodable BtcAttr data at activation: want an error")
+	}
+
+	early := &types.Header{Number: big.NewInt(9), Time: activation - 1, Difficulty: big.NewInt(0)}
+	rawdb.WriteHeader(db, early)
+	rawdb.WriteCanonicalHash(db, early.Hash(), 9)
+	if refs, err := v.btcRefs(9); err != nil || len(refs) != 0 {
+		t.Fatalf("pre-activation header without a body: refs=%v err=%v, want none/nil", refs, err)
+	}
+
+	// An unreadable block is an error, not a block without references: a canonical hash without a header,
+	// and a post-activation header without a body.
+	rawdb.WriteCanonicalHash(db, common.Hash{0xaa}, 10)
+	if _, err := v.btcRefs(10); err == nil {
+		t.Fatal("canonical hash without a header: want an error")
+	}
+	late := &types.Header{Number: big.NewInt(11), Time: activation, Difficulty: big.NewInt(0)}
+	rawdb.WriteHeader(db, late)
+	rawdb.WriteCanonicalHash(db, late.Hash(), 11)
+	if _, err := v.btcRefs(11); err == nil {
+		t.Fatal("post-activation header without a body: want an error")
+	}
+}
+
+// A panic outside the scan (here: in the peer request) is contained by the round as well.
+func TestBtcBackfillRoundRecoversFromRequestPanic(t *testing.T) {
+	chain := newFakeBackfillChain(200)
+	fin := uint64(100)
+	chain.finalized = &fin
+	chain.refs[10] = []common.Hash{btcHash(10)}
+	db := rawdb.NewMemoryDatabase()
+	b := newBtcBackfiller(db, chain,
+		func() bool { return true },
+		func(common.Hash) bool { return false },
+		func([]common.Hash, <-chan struct{}) { panic("peer send failed") },
+	)
+	if err := b.tick(); err == nil {
+		t.Fatal("tick returned nil although the request panicked")
+	}
+	// The state was written before the request, so nothing is lost.
+	if got := rawdb.ReadLastBTCConfirmedL2Block(db); got == nil || *got != 9 {
+		t.Fatalf("stored lastBTCConfirmedL2Block = %v, want 9", got)
+	}
+}
+
+// A round hands the peer request its quit channel, so a request in progress stops at shutdown.
+func TestBtcBackfillRequestGetsQuitChannel(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.have[btcHash(10)] = false
+	h.tick(t)
+	if len(h.requested) != 1 {
+		t.Fatalf("requested %d hashes, want 1", len(h.requested))
+	}
+	select {
+	case <-h.lastDone:
+		t.Fatal("the request's done channel is closed before stop")
+	default:
+	}
+	h.b.stop()
+	select {
+	case <-h.lastDone:
+	default:
+		t.Fatal("the request's done channel is not closed by stop")
+	}
+}
+
+// The peer fan-out sends a request in messages of at most btcRequestChunk hashes, in order and without
+// overlap, and stops before the next message once done is closed.
+func TestBtcRequestFanOutChunks(t *testing.T) {
+	e := &Ethereum{handler: &handler{peers: newPeerSet()}}
+	app, net := p2p.MsgPipe()
+	defer app.Close()
+	peer := ethproto.NewPeer(ethproto.ETH68, p2p.NewPeer(enode.ID{1}, "p", nil), net, nil)
+	defer peer.Close()
+	if err := e.handler.peers.registerPeer(peer, nil); err != nil {
+		t.Fatal(err)
+	}
+	hashes := make([]common.Hash, 2*btcRequestChunk+6)
+	for i := range hashes {
+		hashes[i] = btcHash(i + 1)
+	}
+	read := func() []common.Hash {
+		t.Helper()
+		msg, err := app.ReadMsg()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer msg.Discard()
+		if msg.Code != ethproto.GetBtcBlocksMsg {
+			t.Fatalf("message code %#x, want GetBtcBlocksMsg", msg.Code)
+		}
+		var req ethproto.GetBTCBlocksPacket
+		if err := msg.Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		return req.GetBTCBlocksRequest
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		e.requestBtcHashesFromPeers(e.handler.peers.all(), hashes, nil)
+		close(finished)
+	}()
+	var got []common.Hash
+	for i, want := range []int{btcRequestChunk, btcRequestChunk, 6} {
+		chunk := read()
+		if len(chunk) != want {
+			t.Fatalf("message %d carries %d hashes, want %d", i, len(chunk), want)
+		}
+		got = append(got, chunk...)
+	}
+	<-finished
+	if !reflect.DeepEqual(got, hashes) {
+		t.Fatal("the messages together are not the requested hashes in order")
+	}
+
+	// done closed after the first message: the second is not sent.
+	done := make(chan struct{})
+	finished = make(chan struct{})
+	go func() {
+		e.requestBtcHashesFromPeers(e.handler.peers.all(), hashes, done)
+		close(finished)
+	}()
+	msg, err := app.ReadMsg() // the sender is now blocked until this message is discarded
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(done)
+	msg.Discard()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fan-out sent another message although done was closed")
+	}
+}
+
+// The peer fan-out sends nothing when done is already closed.
+func TestBtcRequestFanOutStopsWhenDone(t *testing.T) {
+	e := &Ethereum{handler: &handler{peers: newPeerSet()}}
+	app, net := p2p.MsgPipe()
+	defer app.Close()
+	peer := ethproto.NewPeer(ethproto.ETH68, p2p.NewPeer(enode.ID{1}, "p", nil), net, nil)
+	defer peer.Close()
+	if err := e.handler.peers.registerPeer(peer, nil); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	close(done)
+	finished := make(chan struct{})
+	go func() {
+		// Nobody reads the pipe: a send would block forever.
+		e.requestBtcHashesFromPeers(e.handler.peers.all(), []common.Hash{btcHash(1)}, done)
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fan-out attempted a send although done was closed")
 	}
 }
