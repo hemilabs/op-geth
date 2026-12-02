@@ -1427,3 +1427,73 @@ func TestBtcBlockInsertErrorIsLoggedAtError(t *testing.T) {
 	}
 	require.True(t, found, "an insert failure must be logged")
 }
+
+// walkProbe points the tbcBlocksAvailableToHeader seam at a stub that reports each ancestor walk it sees.
+func walkProbe(t *testing.T) chan chainhash.Hash {
+	walked := make(chan chainhash.Hash, 16)
+	orig := tbcBlocksAvailableToHeader
+	tbcBlocksAvailableToHeader = func(_ context.Context, h *wire.BlockHeader) (bool, *[]wire.BlockHeader, *chainhash.Hash, error) {
+		walked <- h.BlockHash()
+		return true, nil, nil, nil
+	}
+	t.Cleanup(func() { tbcBlocksAvailableToHeader = orig })
+	return walked
+}
+
+// TestBtcBlockAboveIndexedHeightSpawnsAncestorWalk: a received block above the indexed height spawns the
+// ancestor walk.
+func TestBtcBlockAboveIndexedHeightSpawnsAncestorWalk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TBC full-node integration test; skipped in -short")
+	}
+	setupLocalnetFullNode(t)
+	walked := walkProbe(t)
+	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
+
+	body := merkleTestBody(0x31)
+	blk := mineRegtestChild(t, &genesis, merkleBodyRoot(body), body) // height 1, indexed height 0
+	driveOneBlock(t, blk)
+	select {
+	case got := <-walked:
+		require.Equal(t, blk.Header.BlockHash(), got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no ancestor walk for a block above the indexed height")
+	}
+}
+
+// TestBtcBlockAtOrBelowIndexedHeightSkipsAncestorWalk: a block AT OR BELOW the indexed height must not spawn the walk.
+func TestBtcBlockAtOrBelowIndexedHeightSkipsAncestorWalk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TBC full-node integration test; skipped in -short")
+	}
+	ctx := setupLocalnetFullNode(t)
+	walked := walkProbe(t)
+	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
+
+	bodyA := merkleTestBody(0x41)
+	a1 := mineRegtestChild(t, &genesis, merkleBodyRoot(bodyA), bodyA)
+	driveOneBlock(t, a1)
+	select {
+	case <-walked: // height 1 > indexed 0: walk expected
+	case <-time.After(3 * time.Second):
+		t.Fatal("setup: no ancestor walk for the first block")
+	}
+	// Move the UTXO index to a1 (height 1).
+	require.NoError(t, vm.TBCFullNode.SyncIndexersToHash(ctx, a1.Header.BlockHash()))
+	indexed, err := vm.TBCFullNode.UtxoIndexHash(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, indexed.Height, "setup: UTXO index must be at height 1")
+
+	// A sibling at height 1 (<= indexed height): stored, but no walk.
+	bodyB := merkleTestBody(0x42)
+	b1 := mineRegtestChild(t, &genesis, merkleBodyRoot(bodyB), bodyB)
+	driveOneBlock(t, b1)
+	avail, err := vm.TBCFullNode.FullBlockAvailable(ctx, b1.Header.BlockHash())
+	require.NoError(t, err)
+	require.True(t, avail, "the old block must still be stored")
+	select {
+	case got := <-walked:
+		t.Fatalf("ancestor walk spawned for block %s at or below the indexed height", got)
+	case <-time.After(500 * time.Millisecond):
+	}
+}

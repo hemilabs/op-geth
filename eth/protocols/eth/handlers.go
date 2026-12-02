@@ -713,6 +713,17 @@ func handleBTCBlocks(backend Backend, msg Decoder, peer *Peer) error {
 		}
 
 		log.Info("Added BTC block from geth P2P to TBC", "block", hash.String(), "height", insert)
+		// The ancestor walk finds blocks still needed to index from the indexed tip up to this block. For a
+		// block ON the indexed chain at or below the indexed height there is nothing to find, yet the walk
+		// still steps from the tip down to the block's height — seconds of store reads for an old block,
+		// which is what blocks fetched to fill gaps in history are. Skip it by height. This also skips the
+		// walk for a FORK block at or below the indexed height, whose fork-mates the walk would have
+		// requested; those are still fetched if they are ever needed (a walk from any later block on that
+		// fork, the per-peer prefetchBTCBlocks backstop that re-derives everything on the path to the
+		// consensus tip, TBC's own sync, and the BTC backfiller for anything an L2 block references).
+		if indexed, err := vm.TBCFullNode.UtxoIndexHash(vm.MainCtx); err == nil && insert <= int64(indexed.Height) {
+			continue
+		}
 		go requestMissingAncestors(peer, &msgBlock.Header)
 	}
 
