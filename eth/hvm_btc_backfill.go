@@ -73,6 +73,9 @@ const (
 	// size.
 	btcMaxRequestHashesPerRound = 4 * btcRequestChunk
 
+	// btcBackfillRequestPeers is how many peers a backfill request larger than one message is spread over.
+	btcBackfillRequestPeers = 3
+
 	// btcBackfillScanStateVersion is the schema version of the persisted scan state. A record with any other
 	// version is discarded, which is safe: the scan then resumes from lastBTCConfirmedL2Block.
 	btcBackfillScanStateVersion = 1

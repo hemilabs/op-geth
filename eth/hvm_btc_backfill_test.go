@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -907,6 +908,30 @@ func TestBtcBackfillPrunePanicDoesNotStopScan(t *testing.T) {
 	}
 }
 
+// TestRandomSubset pins the peer-selection helper used for backfill requests.
+func TestRandomSubset(t *testing.T) {
+	if got := randomSubset([]int{}, 3); len(got) != 0 {
+		t.Fatalf("empty input -> %v", got)
+	}
+	if got := randomSubset([]int{1, 2}, 3); len(got) != 2 {
+		t.Fatalf("fewer items than k -> %v, want both", got)
+	}
+	// Over many draws from 7 items every item must be picked, each draw has 3 distinct items.
+	seen := map[int]int{}
+	for i := 0; i < 500; i++ {
+		got := randomSubset([]int{0, 1, 2, 3, 4, 5, 6}, 3)
+		if len(got) != 3 || got[0] == got[1] || got[0] == got[2] || got[1] == got[2] {
+			t.Fatalf("draw %v is not 3 distinct items", got)
+		}
+		for _, x := range got {
+			seen[x]++
+		}
+	}
+	if len(seen) != 7 {
+		t.Fatalf("500 draws of 3 reached only %d of 7 items: %v", len(seen), seen)
+	}
+}
+
 // The per-round bounds on what is asked of peers: the forward scan stops for the round once it has found
 // btcMaxRequestHashesPerRound new missing hashes (and resumes next round), and a deferred set larger than
 // that is re-requested one window at a time — once per retry interval, or on the next round while blocks are
@@ -1038,6 +1063,127 @@ func TestBtcBackfillNextRetryWindow(t *testing.T) {
 	// Wrap around the end of the rotating part.
 	b.retryCursor = rest[len(rest)-3]
 	check("wrap", b.nextRetryWindow(slices.Clone(set), origins), append(slices.Clone(rest[len(rest)-2:]), rest[:rot-2]...))
+}
+
+// TestBtcBackfillMultiChunkRequestIsSplitAcrossPeers: a multi-chunk request must be split across the picked
+// peers, each chunk to ONE peer.
+func TestBtcBackfillMultiChunkRequestIsSplitAcrossPeers(t *testing.T) {
+	e := &Ethereum{handler: &handler{peers: newPeerSet()}}
+	const nPeers = 5
+	var (
+		mu      sync.Mutex
+		perHash = map[common.Hash]int{}
+		perPeer = map[int]int{}
+		msgs    int
+		wg      sync.WaitGroup
+		apps    []*p2p.MsgPipeRW
+	)
+	for i := 0; i < nPeers; i++ {
+		app, net := p2p.MsgPipe()
+		apps = append(apps, app)
+		var id enode.ID
+		id[0] = byte(i + 1)
+		peer := ethproto.NewPeer(ethproto.ETH68, p2p.NewPeer(id, "p", nil), net, nil)
+		defer peer.Close()
+		if err := e.handler.peers.registerPeer(peer, nil); err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for {
+				msg, err := app.ReadMsg()
+				if err != nil {
+					return
+				}
+				var p ethproto.GetBTCBlocksPacket
+				if err := msg.Decode(&p); err != nil {
+					t.Errorf("decode: %v", err)
+					return
+				}
+				mu.Lock()
+				msgs++
+				perPeer[i]++
+				if len(p.GetBTCBlocksRequest) > btcRequestChunk {
+					t.Errorf("message carries %d hashes, cap %d", len(p.GetBTCBlocksRequest), btcRequestChunk)
+				}
+				for _, h := range p.GetBTCBlocksRequest {
+					perHash[h]++
+				}
+				mu.Unlock()
+			}
+		}(i)
+	}
+	hashes := make([]common.Hash, btcMaxRequestHashesPerRound)
+	for i := range hashes {
+		hashes[i][0] = 0xbb
+		binary.BigEndian.PutUint64(hashes[i][24:], uint64(i+1))
+	}
+	e.requestBtcHashesForBackfill(hashes, nil)
+	for _, app := range apps {
+		app.Close()
+	}
+	wg.Wait()
+
+	if want := btcMaxRequestHashesPerRound / btcRequestChunk; msgs != want {
+		t.Fatalf("multi-chunk request sent %d messages, want %d (one per chunk, not one per chunk per peer)", msgs, want)
+	}
+	if len(perHash) != len(hashes) {
+		t.Fatalf("%d distinct hashes requested, want %d", len(perHash), len(hashes))
+	}
+	for h, n := range perHash {
+		if n != 1 {
+			t.Fatalf("hash %x requested %d times, want 1", h, n)
+		}
+	}
+	if len(perPeer) != btcBackfillRequestPeers {
+		t.Fatalf("chunks went to %d peers, want %d", len(perPeer), btcBackfillRequestPeers)
+	}
+}
+
+// A backfill request that fits in one message goes to every peer, so a block held by a single peer is found
+// at once.
+func TestBtcBackfillSingleChunkRequestGoesToAllPeers(t *testing.T) {
+	e := &Ethereum{handler: &handler{peers: newPeerSet()}}
+	const nPeers = 5
+	var (
+		wg   sync.WaitGroup
+		got  = make([]int, nPeers)
+		apps []*p2p.MsgPipeRW
+	)
+	for i := 0; i < nPeers; i++ {
+		app, net := p2p.MsgPipe()
+		apps = append(apps, app)
+		var id enode.ID
+		id[0] = byte(i + 1)
+		peer := ethproto.NewPeer(ethproto.ETH68, p2p.NewPeer(id, "p", nil), net, nil)
+		defer peer.Close()
+		if err := e.handler.peers.registerPeer(peer, nil); err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for {
+				msg, err := app.ReadMsg()
+				if err != nil {
+					return
+				}
+				msg.Discard()
+				got[i]++
+			}
+		}(i)
+	}
+	e.requestBtcHashesForBackfill([]common.Hash{btcHash(1), btcHash(2)}, nil)
+	for _, app := range apps {
+		app.Close()
+	}
+	wg.Wait()
+	for i, n := range got {
+		if n != 1 {
+			t.Fatalf("peer %d received %d messages, want 1 (a single-message request goes to every peer)", i, n)
+		}
+	}
 }
 
 // A panic outside the scan (here: in the peer request) is contained by the round as well.
