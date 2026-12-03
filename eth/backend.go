@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/rand"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -503,10 +504,10 @@ func New(stack *node.Node, config *ethconfig.Config, ctx context.Context) (*Ethe
 	if config.HvmEnabled {
 		eth.btcBackfill = newBtcBackfiller(
 			eth.chainDb,
-			blockchainBackfillView{bc: eth.blockchain},
+			blockchainBackfillView{bc: eth.blockchain, db: eth.chainDb, config: eth.blockchain.Config()},
 			func() bool { return vm.TBCFullNode != nil && eth.handler.peers.len() > 0 },
 			vm.BlockAvailableByCommonHash,
-			eth.requestBtcHashesFromAllPeers,
+			eth.requestBtcHashesForBackfill,
 		)
 	}
 
@@ -573,11 +574,51 @@ func (e *Ethereum) SendRequestForHashToAllPeers(hash common.Hash) {
 	e.requestBtcHashesFromAllPeers([]common.Hash{hash})
 }
 
-// requestBtcHashesFromAllPeers requests the given BTC blocks from every connected peer, in chunks no larger
-// than a peer will serve in one response. Best-effort: send errors are logged, not returned.
+// requestBtcHashesFromAllPeers requests the given BTC blocks from every connected peer. See
+// requestBtcHashesFromPeers.
 func (e *Ethereum) requestBtcHashesFromAllPeers(hashes []common.Hash) {
-	for _, peer := range e.handler.peers.all() {
+	e.requestBtcHashesFromPeers(e.handler.peers.all(), hashes, nil)
+}
+
+// requestBtcHashesForBackfill sends a backfiller request. A request that fits in one message goes to every
+// connected peer, so a block that only one peer holds is found at once. A larger request is split into
+// chunks, each sent to one of btcBackfillRequestPeers peers picked at random for this call: every peer that
+// has a block answers with a full copy, so sending many chunks to every peer would multiply a large download
+// by the peer count, and the picked peers then serve different blocks rather than copies of the same ones.
+func (e *Ethereum) requestBtcHashesForBackfill(hashes []common.Hash, done <-chan struct{}) {
+	peers := e.handler.peers.all()
+	if len(hashes) <= btcRequestChunk {
+		e.requestBtcHashesFromPeers(peers, hashes, done)
+		return
+	}
+	picked := randomSubset(peers, btcBackfillRequestPeers)
+	if len(picked) == 0 {
+		return
+	}
+	for chunk, start := 0, 0; start < len(hashes); chunk, start = chunk+1, start+btcRequestChunk {
+		end := min(start+btcRequestChunk, len(hashes))
+		e.requestBtcHashesFromPeers(picked[chunk%len(picked):chunk%len(picked)+1], hashes[start:end], done)
+	}
+}
+
+// randomSubset returns up to k distinct items chosen uniformly at random. It reorders items.
+func randomSubset[T any](items []T, k int) []T {
+	rand.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
+	return items[:max(0, min(k, len(items)))]
+}
+
+// requestBtcHashesFromPeers requests the given BTC blocks from each of the given peers, in chunks no larger
+// than a peer will serve in one response. Best-effort: send errors are logged, not returned. If done is
+// non-nil and closed, the fan-out stops before the next message — so a shutdown mid-request waits for at most
+// one in-flight send (bounded by the p2p frame write timeout), not for the remaining chunks and peers.
+func (e *Ethereum) requestBtcHashesFromPeers(peers []*ethPeer, hashes []common.Hash, done <-chan struct{}) {
+	for _, peer := range peers {
 		for start := 0; start < len(hashes); start += btcRequestChunk {
+			select {
+			case <-done:
+				return
+			default:
+			}
 			end := min(start+btcRequestChunk, len(hashes))
 			if err := peer.RequestBtcBlocks(hashes[start:end]); err != nil {
 				log.Error("Failed to request BTC blocks from peer", "peer", peer.ID(), "count", end-start, "first", hashes[start], "err", err)

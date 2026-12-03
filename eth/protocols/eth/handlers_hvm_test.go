@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
@@ -304,20 +306,26 @@ func merkleTestBodyN(base byte, n int) []*wire.MsgTx {
 	return txs
 }
 
-// merkleWitnessBody returns a 2-tx body whose first input carries witness data, so the block serializes
-// with the segwit marker. The header still commits the txid (witness-excluded) root, so a correct gate
+// merkleWitnessBody returns a coinbase followed by two transactions with witness data on every input, so
+// the block serializes with the segwit marker. The header still commits the txid (witness-excluded) root, so a correct gate
 // (witness=false) accepts it, exercising the witness-aware wire round-trip (Serialize/Deserialize)
 // end-to-end.
 func merkleWitnessBody() []*wire.MsgTx {
-	w := wire.NewMsgTx(wire.TxVersion)
-	w.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{0x77}, Index: 0},
-		SignatureScript:  []byte{0x01, 0x77},
-		Witness:          wire.TxWitness{{0xaa, 0xbb}, {0xcc, 0xdd, 0xee}},
-		Sequence:         0xffffffff,
-	})
-	w.AddTxOut(&wire.TxOut{Value: 1234, PkScript: []byte{0x51}})
-	return []*wire.MsgTx{w, merkleTestBody(0x78)[0]}
+	mk := func(seed byte) *wire.MsgTx {
+		w := wire.NewMsgTx(wire.TxVersion)
+		for i := byte(0); i < 2; i++ {
+			w.AddTxIn(&wire.TxIn{
+				PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{seed}, Index: uint32(i)},
+				SignatureScript:  []byte{0x01, seed},
+				Witness:          wire.TxWitness{{0xaa, seed, i}, {0xcc, 0xdd, 0xee}},
+				Sequence:         0xffffffff,
+			})
+		}
+		w.AddTxOut(&wire.TxOut{Value: 1234, PkScript: []byte{0x51}})
+		return w
+	}
+	// Coinbase first, as in every real block, then two transactions with witness data on every input.
+	return []*wire.MsgTx{merkleTestBody(0x78)[0], mk(0x77), mk(0x79)}
 }
 
 // driveBlocks feeds multiple MsgBlocks in a single BtcBlocks message through the real handleBTCBlocks,
@@ -416,8 +424,9 @@ func TestGossipMerkleRootMultiTxSubstitutionEndToEnd(t *testing.T) {
 }
 
 // TestGossipMerkleRootWitnessBodyEndToEnd drives a body carrying witness data (segwit wire encoding)
-// whose header commits the txid (non-witness) root. It must be stored, pinning that the gate's
-// witness=false computation matches the header through the witness-aware Serialize/Deserialize round-trip.
+// whose header commits the txid (non-witness) root. It must be accepted, pinning that the gate's
+// witness=false computation matches the header through the witness-aware Serialize/Deserialize round-trip,
+// and it must be STORED without the witness data (see the comment at the insert in handleBTCBlocks).
 func TestGossipMerkleRootWitnessBodyEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live TBC full-node integration test; skipped in -short")
@@ -426,7 +435,7 @@ func TestGossipMerkleRootWitnessBodyEndToEnd(t *testing.T) {
 	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
 
 	body := merkleWitnessBody()
-	require.True(t, body[0].HasWitness(), "the body must carry witness data to exercise the segwit wire path")
+	require.True(t, body[1].HasWitness() && body[2].HasWitness(), "the body must carry witness data to exercise the segwit wire path")
 	blk := mineRegtestChild(t, &genesis, merkleBodyRoot(body), body)
 	hash := blk.Header.BlockHash()
 	require.NoError(t, vm.CheckBTCBlockMerkleRoot(blk), "a segwit body must pass against its TXID root")
@@ -440,6 +449,74 @@ func TestGossipMerkleRootWitnessBodyEndToEnd(t *testing.T) {
 	got, err := vm.TBCFullNode.BlockByHash(ctx, hash)
 	require.NoError(t, err)
 	require.Len(t, got.Transactions(), len(body))
+	// The stored copy must be the witness-stripped form, the same bytes TBC stores when it downloads the
+	// block from the Bitcoin network itself. The header does not commit to witness bytes as far as this
+	// handler checks, so storing what the peer sent would let a peer choose them.
+	for i, tx := range got.Transactions() {
+		require.False(t, tx.MsgTx().HasWitness(), "stored tx %d still carries witness data", i)
+	}
+	var want bytes.Buffer
+	require.NoError(t, blk.SerializeNoWitness(&want))
+	stored, err := got.Bytes()
+	require.NoError(t, err)
+	require.Equal(t, want.Bytes(), stored, "the stored block must be exactly the no-witness serialization of the block sent")
+}
+
+// TestGossipRejectsBodyWithoutCoinbaseEndToEnd drives a forged one-transaction body under a genuine header.
+// The genuine block has two transactions whose txids were ground so that, concatenated, they parse as a
+// single 64-byte transaction; that transaction's txid is then the header's merkle root, so the merkle check
+// alone accepts it. It is not a coinbase, so the body must be dropped, leaving the genuine one storable.
+func TestGossipRejectsBodyWithoutCoinbaseEndToEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TBC full-node integration test; skipped in -short")
+	}
+	ctx := setupLocalnetFullNode(t)
+	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
+
+	// Grind the coinbase and a spend so that L||R reads as: version(4) | 1 input | prevout(36) | 13-byte
+	// script | sequence(4) | 0 outputs | locktime(4).
+	var cb, sp *wire.MsgTx
+	for n := uint32(0); ; n++ {
+		cb = merkleTestBody(0x61)[0]
+		cb.LockTime = n
+		if h := cb.TxHash(); h[4] == 1 {
+			break
+		}
+	}
+	for n := uint32(0); ; n++ {
+		sp = wire.NewMsgTx(wire.TxVersion)
+		sp.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{0x01}}, Sequence: 0xffffffff})
+		sp.AddTxOut(&wire.TxOut{Value: 1000, PkScript: []byte{0x51}})
+		sp.LockTime = n
+		if h := sp.TxHash(); h[9] == 13 && h[27] == 0 {
+			break
+		}
+	}
+	body := []*wire.MsgTx{cb, sp}
+	genuine := mineRegtestChild(t, &genesis, merkleBodyRoot(body), body)
+	hash := genuine.Header.BlockHash()
+
+	var raw bytes.Buffer
+	require.NoError(t, genuine.Header.Serialize(&raw))
+	l, r := cb.TxHash(), sp.TxHash()
+	raw.WriteByte(1)
+	raw.Write(l[:])
+	raw.Write(r[:])
+	forged := new(wire.MsgBlock)
+	require.NoError(t, forged.Deserialize(bytes.NewReader(raw.Bytes())))
+	require.Equal(t, hash, forged.Header.BlockHash())
+	require.Len(t, forged.Transactions, 1)
+	require.NoError(t, vm.CheckBTCBlockMerkleRoot(forged), "the forged body must pass the merkle check, or this test shows nothing")
+
+	driveOneBlock(t, forged)
+	avail, err := vm.TBCFullNode.FullBlockAvailable(ctx, hash)
+	require.NoError(t, err)
+	require.False(t, avail, "a body whose first transaction is not a coinbase must not be stored")
+
+	driveOneBlock(t, genuine)
+	got, err := vm.TBCFullNode.BlockByHash(ctx, hash)
+	require.NoError(t, err)
+	require.Len(t, got.Transactions(), 2, "the genuine body must still be storable afterwards")
 }
 
 // TestGossipMerkleRootMultiBlockContinueEndToEnd pins the `continue` contract: a merkle-mismatched block
@@ -1296,4 +1373,127 @@ func TestServeBTCBlocksReplyStaysUnderMaxMessageSize(t *testing.T) {
 	require.Less(t, len(enc), int(maxMessageSize),
 		"assembled BtcBlocks reply (%d blocks, %d bytes) must stay under maxMessageSize (%d)",
 		len(response), len(enc), maxMessageSize)
+}
+
+// recordingHandler is a slog.Handler that keeps every record it is given.
+type recordingHandler struct {
+	mu   sync.Mutex
+	recs []slog.Record
+}
+
+func (h *recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.recs = append(h.recs, r)
+	return nil
+}
+func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestBtcBlockInsertErrorIsLoggedAtError: a failed BlockInsert is logged at Error. The insert is made to fail
+// with a block whose parent header TBC does not know: it passes the proof-of-work check, the contextual
+// difficulty check is skipped, its header insert fails, and BlockInsert then fails on the missing header.
+func TestBtcBlockInsertErrorIsLoggedAtError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TBC full-node integration test; skipped in -short")
+	}
+	ctx := setupLocalnetFullNode(t)
+	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
+	unknownParent := genesis
+	unknownParent.Nonce ^= 0x5a5a5a5a // a header TBC has never seen
+
+	body := merkleTestBody(0x51)
+	blk := mineRegtestChild(t, &unknownParent, merkleBodyRoot(body), body)
+
+	rec := &recordingHandler{}
+	orig := log.Root()
+	log.SetDefault(log.NewLogger(rec))
+	defer log.SetDefault(orig)
+	driveOneBlock(t, blk)
+	log.SetDefault(orig)
+
+	avail, err := vm.TBCFullNode.FullBlockAvailable(ctx, blk.Header.BlockHash())
+	require.True(t, err != nil || !avail, "the block must not have been stored")
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	found := false
+	for _, r := range rec.recs {
+		if r.Message == "Unable to add BTC block to TBC" {
+			found = true
+			require.Equal(t, log.LevelError, r.Level, "an insert failure must be logged at Error")
+		}
+	}
+	require.True(t, found, "an insert failure must be logged")
+}
+
+// walkProbe points the tbcBlocksAvailableToHeader seam at a stub that reports each ancestor walk it sees.
+func walkProbe(t *testing.T) chan chainhash.Hash {
+	walked := make(chan chainhash.Hash, 16)
+	orig := tbcBlocksAvailableToHeader
+	tbcBlocksAvailableToHeader = func(_ context.Context, h *wire.BlockHeader) (bool, *[]wire.BlockHeader, *chainhash.Hash, error) {
+		walked <- h.BlockHash()
+		return true, nil, nil, nil
+	}
+	t.Cleanup(func() { tbcBlocksAvailableToHeader = orig })
+	return walked
+}
+
+// TestBtcBlockAboveIndexedHeightSpawnsAncestorWalk: a received block above the indexed height spawns the
+// ancestor walk.
+func TestBtcBlockAboveIndexedHeightSpawnsAncestorWalk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TBC full-node integration test; skipped in -short")
+	}
+	setupLocalnetFullNode(t)
+	walked := walkProbe(t)
+	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
+
+	body := merkleTestBody(0x31)
+	blk := mineRegtestChild(t, &genesis, merkleBodyRoot(body), body) // height 1, indexed height 0
+	driveOneBlock(t, blk)
+	select {
+	case got := <-walked:
+		require.Equal(t, blk.Header.BlockHash(), got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no ancestor walk for a block above the indexed height")
+	}
+}
+
+// TestBtcBlockAtOrBelowIndexedHeightSkipsAncestorWalk: a block AT OR BELOW the indexed height must not spawn the walk.
+func TestBtcBlockAtOrBelowIndexedHeightSkipsAncestorWalk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TBC full-node integration test; skipped in -short")
+	}
+	ctx := setupLocalnetFullNode(t)
+	walked := walkProbe(t)
+	genesis := chaincfg.RegressionNetParams.GenesisBlock.Header
+
+	bodyA := merkleTestBody(0x41)
+	a1 := mineRegtestChild(t, &genesis, merkleBodyRoot(bodyA), bodyA)
+	driveOneBlock(t, a1)
+	select {
+	case <-walked: // height 1 > indexed 0: walk expected
+	case <-time.After(3 * time.Second):
+		t.Fatal("setup: no ancestor walk for the first block")
+	}
+	// Move the UTXO index to a1 (height 1).
+	require.NoError(t, vm.TBCFullNode.SyncIndexersToHash(ctx, a1.Header.BlockHash()))
+	indexed, err := vm.TBCFullNode.UtxoIndexHash(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, indexed.Height, "setup: UTXO index must be at height 1")
+
+	// A sibling at height 1 (<= indexed height): stored, but no walk.
+	bodyB := merkleTestBody(0x42)
+	b1 := mineRegtestChild(t, &genesis, merkleBodyRoot(bodyB), bodyB)
+	driveOneBlock(t, b1)
+	avail, err := vm.TBCFullNode.FullBlockAvailable(ctx, b1.Header.BlockHash())
+	require.NoError(t, err)
+	require.True(t, avail, "the old block must still be stored")
+	select {
+	case got := <-walked:
+		t.Fatalf("ancestor walk spawned for block %s at or below the indexed height", got)
+	case <-time.After(500 * time.Millisecond):
+	}
 }

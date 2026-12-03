@@ -308,6 +308,20 @@ func WriteLastBTCConfirmedL2Block(db ethdb.KeyValueWriter, number uint64) {
 	}
 }
 
+// ReadBTCBackfillScanState returns the hVM BTC backfiller's opaque scan-state blob, or nil if none is stored.
+// The blob's format is owned by the eth package, its only consumer; rawdb stores it verbatim.
+func ReadBTCBackfillScanState(db ethdb.KeyValueReader) []byte {
+	data, _ := db.Get(btcBackfillScanStateKey)
+	return data
+}
+
+// WriteBTCBackfillScanState stores the hVM BTC backfiller's opaque scan-state blob.
+func WriteBTCBackfillScanState(db ethdb.KeyValueWriter, blob []byte) {
+	if err := db.Put(btcBackfillScanStateKey, blob); err != nil {
+		log.Crit("Failed to store the BTC backfill scan state", "err", err)
+	}
+}
+
 // ReadHeaderRange returns the rlp-encoded headers, starting at 'number', and going
 // backwards towards genesis. This method assumes that the caller already has
 // placed a cap on count, to prevent DoS issues.

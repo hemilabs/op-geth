@@ -123,6 +123,28 @@ func GetTBCFullNodeSyncStatus() *tbc.SyncInfo {
 	return &syncInfo
 }
 
+// RestartTBCFullNode tears down the current TBC full node and starts a new one.
+//
+// CONCURRENCY INVARIANT: TBCFullNode, MainCtx, TBCFullNodeConfig and TBCFullNodeCtxCancel are written only
+// by SetupTBCFullNode. Today that happens exactly once, at startup (cmd/geth makeFullNode), strictly before
+// any reader goroutine — the eth backend, its hVM BTC backfiller, the precompiles and the eth protocol
+// handlers — is created, so those globals are effectively write-once and need no synchronization. This
+// function is the ONLY path that would reassign them at runtime, and it currently has no caller. Before
+// wiring it to run while the node is live, guard every reader and these writers with a mutex or
+// atomic.Pointer: dozens of unsynchronized readers (see the precompiles and eth/protocols/eth handlers)
+// would otherwise race the reassignment. The backfiller additionally tolerates reading a torn/closing node
+// during such a restart because its round is panic-recovered (see btcBackfiller.tick), but that contains the
+// fault for one caller only — it is not a substitute for synchronizing the globals.
+//
+// Synchronizing the globals is not sufficient for the backfiller either, if a restart is ever changed to
+// leave TBCFullNode nil for a while (as written it does not: the old, cancelled node stays assigned until
+// SetupTBCFullNode replaces it). BlockAvailableByCommonHash reports "available" while TBCFullNode is nil,
+// and the backfiller checks for a nil node only at the start of a round. A node going nil mid-round would be
+// read as "TBC has this block": the scan would pass L2 blocks without recording their missing BTC blocks and
+// drop its whole deferred set, and both results are stored (lastBTCConfirmedL2Block would advance) — a silent
+// gap, not a panic. Such a restart must therefore also keep the backfiller from running against an absent
+// node (or give it an availability check that can say "unknown").
+//
 // TODO: Better way to shut down current TBC instance and start up a new one without hard-coded waiting times
 func RestartTBCFullNode(ctx context.Context) error {
 	TBCFullNodeCtxCancel()

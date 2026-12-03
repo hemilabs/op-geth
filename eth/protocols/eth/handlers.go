@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/ethereum/go-ethereum/common"
@@ -473,7 +474,8 @@ var (
 	btcPoWRejectLogLimiter = rate.NewLimiter(rate.Every(5*time.Second), 4)
 
 	// hvmBTCGossipMerkleReject counts gossiped BTC block bodies dropped because their transactions do not
-	// hash to the header's committed merkle root. The gate below binds a gossiped body to its header's
+	// hash to the header's committed merkle root, or because the body does not start with a coinbase (which
+	// the merkle check needs in order to bind the body to the header; see handleBTCBlocks). The gate below binds a gossiped body to its header's
 	// merkle root before storage, so a body of substituted transactions cannot be admitted under a real
 	// consensus-chain header hash (see vm.CheckBTCBlockMerkleRoot). A sustained non-zero rate means a peer
 	// is feeding bodies that do not match their headers.
@@ -565,6 +567,11 @@ func handleBTCBlocks(backend Backend, msg Decoder, peer *Peer) error {
 		log.Info("BTC Blocks decode error", "err", err)
 		return fmt.Errorf("%w: message %v: %v", errDecode, msg, err)
 	}
+
+	// Mark the request answered, as every other tracked request/response pair does: RequestBtcBlocks tracks
+	// each request it sends, and a tracked request that is never fulfilled stays in the tracker until its
+	// timeout and is counted as lost. (An unsolicited response is simply counted as stale.)
+	requestTracker.Fulfil(peer.id, peer.version, BtcBlocksMsg, res.RequestId)
 
 	log.Debug("Peer BTC Blocks packet info", "len", len(res.BTCBlocksResponse))
 
@@ -661,16 +668,62 @@ func handleBTCBlocks(backend Backend, msg Decoder, peer *Peer) error {
 			continue
 		}
 
+		// The first transaction must be a coinbase. The merkle check alone does not bind the body to the
+		// header: the two 32-byte children of a merkle node, concatenated, can be made to parse as one 64-byte
+		// transaction, so a block whose top two merkle children were ground to such a shape (cheap for its
+		// miner, and for anyone on a test network) also "matches" as a one-transaction body containing none of
+		// its real transactions. Such a transaction cannot be a coinbase — that would need 36 chosen bytes
+		// inside a hash — and every real block starts with one. TBC keeps the first copy of a block it is
+		// given, and the hVM precompiles and indexers read from it, so a forged body must not get in.
+		if !blockchain.IsCoinBaseTx(msgBlock.Transactions[0]) {
+			hvmBTCGossipMerkleReject.Inc(1)
+			if btcMerkleRejectLogLimiter.Allow() {
+				log.Warn("hVM BTC gossip REJECT — first transaction of the body is not a coinbase; not storing body",
+					"block", hash.String(), "peer", peer.ID())
+			}
+			continue
+		}
+
+		// Store the witness-stripped form of the block, whatever encoding the peer sent. Nothing above
+		// constrains witness bytes: the header commits only to the txid merkle root, and the segwit witness
+		// commitment is not checked. TBC keeps the first copy of a block it is given and never re-validates
+		// it, and hVM precompiles return witness data from that copy during L2 execution, so storing the
+		// peer's bytes would let a peer decide what those precompiles return on this node. At the pinned TBC
+		// version the embedded node downloads blocks from the Bitcoin network WITHOUT witness data
+		// (getdata MSG_BLOCK), so the stripped form is also what nodes syncing from honest Bitcoin peers
+		// hold. After the checks above, the stripped transactions are the ones the header commits to.
+		//
+		// If TBC is ever upgraded to store witness data (upstream heminetwork does so from its "restore
+		// witness data in block storage" change, #972), this must change in step with it: require a valid
+		// witness commitment here (blockchain.ValidateWitnessCommitment) and reject stripped copies instead.
+		for _, tx := range msgBlock.Transactions {
+			for _, in := range tx.TxIn {
+				in.Witness = nil
+			}
+		}
+
 		insert, err := vm.TBCFullNode.BlockInsert(vm.MainCtx, &msgBlock)
 		if err != nil {
-			// Note: if there is a race condition which inserts the block from elsewhere (either TBC peers or other geth peers)
-			// between the FullBlockAvailable call and this insert, it will produce an insert error (database.DuplicateError)
-			// but that is harmless and will be printed below.
+			// Note: a concurrent insert of the same block from elsewhere (TBC's own peers or other geth peers)
+			// between the FullBlockAvailable call and this insert is NOT an error: TBC keeps the copy it has
+			// and returns normally. An error here, including database.DuplicateError (which this TBC version
+			// returns when its existence lookup itself fails), is a real store problem.
 			log.Error("Unable to add BTC block to TBC", "badIndex", i, "block", hash.String(), "err", err)
 			continue
 		}
 
 		log.Info("Added BTC block from geth P2P to TBC", "block", hash.String(), "height", insert)
+		// The ancestor walk finds blocks still needed to index from the indexed tip up to this block. For a
+		// block ON the indexed chain at or below the indexed height there is nothing to find, yet the walk
+		// still steps from the tip down to the block's height — seconds of store reads for an old block,
+		// which is what blocks fetched to fill gaps in history are. Skip it by height. This also skips the
+		// walk for a FORK block at or below the indexed height, whose fork-mates the walk would have
+		// requested; those are still fetched if they are ever needed (a walk from any later block on that
+		// fork, the per-peer prefetchBTCBlocks backstop that re-derives everything on the path to the
+		// consensus tip, TBC's own sync, and the BTC backfiller for anything an L2 block references).
+		if indexed, err := vm.TBCFullNode.UtxoIndexHash(vm.MainCtx); err == nil && insert <= int64(indexed.Height) {
+			continue
+		}
 		go requestMissingAncestors(peer, &msgBlock.Header)
 	}
 

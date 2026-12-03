@@ -91,6 +91,11 @@ var (
 	// by all lower L2 blocks is present in the TBC full node (hVM BTC backfill progress).
 	lastBTCConfirmedL2BlockKey = []byte("LastBTCConfirmedL2Block")
 
+	// btcBackfillScanStateKey holds the hVM BTC backfiller's scan state beyond lastBTCConfirmedL2Block: how
+	// far the scan has got and which referenced BTC blocks it passed that are still missing. The value is an
+	// opaque blob owned by the eth package.
+	btcBackfillScanStateKey = []byte("LastBTCBackfillScanState")
+
 	// fastTxLookupLimitKey tracks the transaction lookup limit during fast sync.
 	// This flag is deprecated, it's kept to avoid reporting errors when inspect
 	// database.
