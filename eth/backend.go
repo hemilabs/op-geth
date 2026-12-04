@@ -138,6 +138,10 @@ type Ethereum struct {
 
 	shutdownTracker *shutdowncheck.ShutdownTracker // Tracks if and when the node has shutdown ungracefully
 
+	// btcBackfill walks L2 history and fetches any referenced BTC blocks missing from the TBC full node.
+	// Nil unless hVM is enabled.
+	btcBackfill *btcBackfiller
+
 	// OP-Stack additions
 	seqRPCService        *rpc.Client
 	historicalRPCService *rpc.Client
@@ -496,6 +500,18 @@ func New(stack *node.Node, config *ethconfig.Config, ctx context.Context) (*Ethe
 
 	eth.dropper = newDropper(eth.p2pServer.MaxDialedConns(), eth.p2pServer.MaxInboundConns())
 
+	if config.HvmEnabled {
+		eth.btcBackfill = newBtcBackfiller(
+			eth.chainDb,
+			blockchainBackfillView{bc: eth.blockchain, db: eth.chainDb, config: eth.blockchain.Config()},
+			func() bool { return vm.TBCFullNode != nil && eth.handler.peers.len() > 0 },
+			vm.BlockAvailableByCommonHash,
+			func(hashes []common.Hash, done <-chan struct{}) {
+				eth.requestBtcHashesFromPeers(eth.handler.peers.all(), hashes, done)
+			},
+		)
+	}
+
 	eth.miner = miner.New(eth, config.Miner, eth.engine)
 	eth.miner.SetExtra(makeExtraData(config.Miner.ExtraData))
 	eth.miner.SetPrioAddresses(config.TxPool.Locals)
@@ -556,9 +572,32 @@ func (e *Ethereum) SendRequestForHashToAllPeers(hash common.Hash) {
 	}()
 	log.Trace("BTC block not found in TBC, making peer requests for block", "hash", hash)
 
-	for _, peer := range e.handler.peers.all() {
-		if err := peer.RequestBtcBlocks([]common.Hash{hash}); err != nil {
-			log.Error("Failed to request BTC block from peer", "peer", peer.ID(), "hash", hash, "err", err)
+	e.requestBtcHashesFromAllPeers([]common.Hash{hash})
+}
+
+// requestBtcHashesFromAllPeers requests the given BTC blocks from every connected peer. See
+// requestBtcHashesFromPeers.
+func (e *Ethereum) requestBtcHashesFromAllPeers(hashes []common.Hash) {
+	e.requestBtcHashesFromPeers(e.handler.peers.all(), hashes, nil)
+}
+
+// requestBtcHashesFromPeers requests the given BTC blocks from each of the given peers, in chunks no larger
+// than a peer will serve in one response. Best-effort: send errors are logged, not returned. If done is
+// non-nil and closed, the fan-out stops before the next message — so a shutdown mid-request waits for at most
+// one in-flight send (bounded by the p2p frame write timeout), not for the remaining chunks and peers.
+func (e *Ethereum) requestBtcHashesFromPeers(peers []*ethPeer, hashes []common.Hash, done <-chan struct{}) {
+	for _, peer := range peers {
+		for start := 0; start < len(hashes); start += btcRequestChunk {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			end := min(start+btcRequestChunk, len(hashes))
+			if err := peer.RequestBtcBlocks(hashes[start:end]); err != nil {
+				log.Error("Failed to request BTC blocks from peer", "peer", peer.ID(), "count", end-start, "first", hashes[start], "err", err)
+				break
+			}
 		}
 	}
 }
@@ -675,6 +714,10 @@ func (s *Ethereum) Start() error {
 	// start log indexer
 	s.filterMaps.Start()
 	go s.updateFilterMapsHeads()
+
+	if s.btcBackfill != nil {
+		s.btcBackfill.start()
+	}
 	return nil
 }
 
@@ -792,6 +835,11 @@ func (s *Ethereum) setupDiscovery() error {
 // Stop implements node.Lifecycle, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	// Stop the BTC backfiller before the peer set it requests through is torn down.
+	if s.btcBackfill != nil {
+		s.btcBackfill.stop()
+	}
+
 	// Stop all the peer-related stuff first.
 	s.discmix.Close()
 	s.dropper.Stop()

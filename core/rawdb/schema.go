@@ -87,6 +87,10 @@ var (
 	// txIndexTailKey tracks the oldest block whose transactions have been indexed.
 	txIndexTailKey = []byte("TransactionIndexTail")
 
+	// lastBTCConfirmedL2BlockHashKey tracks the hash of the highest L2 block such that every BTC block
+	// referenced by it and by all lower L2 blocks is present in the TBC full node (hVM BTC backfill progress).
+	lastBTCConfirmedL2BlockHashKey = []byte("LastBTCConfirmedL2BlockHash")
+
 	// fastTxLookupLimitKey tracks the transaction lookup limit during fast sync.
 	// This flag is deprecated, it's kept to avoid reporting errors when inspect
 	// database.

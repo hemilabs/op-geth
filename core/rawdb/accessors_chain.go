@@ -289,6 +289,25 @@ func DeleteTxIndexTail(db ethdb.KeyValueWriter) {
 	}
 }
 
+// ReadLastBTCConfirmedL2BlockHash retrieves the hash of the highest L2 block such that every BTC block
+// referenced by it and by all lower L2 blocks is present in the TBC full node. Returns the zero hash if not
+// stored.
+func ReadLastBTCConfirmedL2BlockHash(db ethdb.KeyValueReader) common.Hash {
+	data, _ := db.Get(lastBTCConfirmedL2BlockHashKey)
+	if len(data) != common.HashLength {
+		return common.Hash{}
+	}
+	return common.BytesToHash(data)
+}
+
+// WriteLastBTCConfirmedL2BlockHash stores the hash of the highest L2 block such that every BTC block
+// referenced by it and by all lower L2 blocks is present in the TBC full node.
+func WriteLastBTCConfirmedL2BlockHash(db ethdb.KeyValueWriter, hash common.Hash) {
+	if err := db.Put(lastBTCConfirmedL2BlockHashKey, hash.Bytes()); err != nil {
+		log.Crit("Failed to store the last BTC-confirmed L2 block hash", "err", err)
+	}
+}
+
 // ReadHeaderRange returns the rlp-encoded headers, starting at 'number', and going
 // backwards towards genesis. This method assumes that the caller already has
 // placed a cap on count, to prevent DoS issues.
