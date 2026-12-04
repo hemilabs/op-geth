@@ -503,10 +503,12 @@ func New(stack *node.Node, config *ethconfig.Config, ctx context.Context) (*Ethe
 	if config.HvmEnabled {
 		eth.btcBackfill = newBtcBackfiller(
 			eth.chainDb,
-			blockchainBackfillView{bc: eth.blockchain},
+			blockchainBackfillView{bc: eth.blockchain, db: eth.chainDb, config: eth.blockchain.Config()},
 			func() bool { return vm.TBCFullNode != nil && eth.handler.peers.len() > 0 },
 			vm.BlockAvailableByCommonHash,
-			eth.requestBtcHashesFromAllPeers,
+			func(hashes []common.Hash, done <-chan struct{}) {
+				eth.requestBtcHashesFromPeers(eth.handler.peers.all(), hashes, done)
+			},
 		)
 	}
 
@@ -573,11 +575,24 @@ func (e *Ethereum) SendRequestForHashToAllPeers(hash common.Hash) {
 	e.requestBtcHashesFromAllPeers([]common.Hash{hash})
 }
 
-// requestBtcHashesFromAllPeers requests the given BTC blocks from every connected peer, in chunks no larger
-// than a peer will serve in one response. Best-effort: send errors are logged, not returned.
+// requestBtcHashesFromAllPeers requests the given BTC blocks from every connected peer. See
+// requestBtcHashesFromPeers.
 func (e *Ethereum) requestBtcHashesFromAllPeers(hashes []common.Hash) {
-	for _, peer := range e.handler.peers.all() {
+	e.requestBtcHashesFromPeers(e.handler.peers.all(), hashes, nil)
+}
+
+// requestBtcHashesFromPeers requests the given BTC blocks from each of the given peers, in chunks no larger
+// than a peer will serve in one response. Best-effort: send errors are logged, not returned. If done is
+// non-nil and closed, the fan-out stops before the next message — so a shutdown mid-request waits for at most
+// one in-flight send (bounded by the p2p frame write timeout), not for the remaining chunks and peers.
+func (e *Ethereum) requestBtcHashesFromPeers(peers []*ethPeer, hashes []common.Hash, done <-chan struct{}) {
+	for _, peer := range peers {
 		for start := 0; start < len(hashes); start += btcRequestChunk {
+			select {
+			case <-done:
+				return
+			default:
+			}
 			end := min(start+btcRequestChunk, len(hashes))
 			if err := peer.RequestBtcBlocks(hashes[start:end]); err != nil {
 				log.Error("Failed to request BTC blocks from peer", "peer", peer.ID(), "count", end-start, "first", hashes[start], "err", err)
