@@ -96,6 +96,20 @@ func (c *fakeBackfillChain) canonicalHash(n uint64) common.Hash {
 	return l2Hash(n)
 }
 
+func (c *fakeBackfillChain) parentHash(h common.Hash) common.Hash {
+	n, ok := c.numbers[h] 
+	if !ok {
+		return common.Hash{}
+	}
+
+	h, ok := c.hashes[n-1] 
+	if !ok {
+		return common.Hash{}
+	}
+
+	return h
+}
+
 func (c *fakeBackfillChain) headerNumber(h common.Hash) (uint64, bool) {
 	if n, ok := c.numbers[h]; ok {
 		return n, true

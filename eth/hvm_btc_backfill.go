@@ -386,7 +386,7 @@ func (b *btcBackfiller) getNextMissingBtcBlocks(from uint64, fromHash common.Has
 		}
 		next := last + 1
 		nextHash := b.chain.canonicalHash(next)
-		if b.chain.parentHash(next) != lastHash {
+		if b.chain.parentHash(nextHash) != lastHash {
 			return last, lastHash, nil, fmt.Errorf("next number's parent unexpected, reorg likely")
 		}
 		log.Trace("hVM BTC backfill: checking L2 block for BTC blocks", "number", next, "hash", nextHash)
