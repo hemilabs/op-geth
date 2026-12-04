@@ -64,8 +64,13 @@ type btcBackfillChain interface {
 	// children. It returns an error if the refs cannot be determined: the block (or its body) is not
 	// available locally, or its BtcAttr data cannot be decoded.
 	btcRefs(number uint64) (hashes []common.Hash, err error)
-
+	// parentHash returns the parent hash of the L2 block with the given hash, or the zero hash if the block
+	// is not known locally.
 	parentHash(common.Hash) common.Hash
+	// lastPreHvmBlock returns the number and hash of the highest canonical L2 block from before hVM Phase 0
+	// activation (genesis if activation is at genesis or not configured). Whenever the scan starts over, this
+	// is the first block it reads (see scanOrigin).
+	lastPreHvmBlock() (number uint64, hash common.Hash)
 }
 
 // blockchainBackfillView adapts *core.BlockChain to btcBackfillChain.
@@ -96,6 +101,9 @@ func (v blockchainBackfillView) canonicalHash(number uint64) common.Hash {
 	return v.bc.GetCanonicalHash(number)
 }
 
+// parentHash returns the parent hash of the L2 block with the given hash, or the zero hash if the block is not
+// known locally. Like btcRefs, it reads the header straight from the database so the scan does not churn the
+// BlockChain's shared caches.
 func (v blockchainBackfillView) parentHash(hash common.Hash) common.Hash {
 	number, ok := rawdb.ReadHeaderNumber(v.db, hash)
 	if !ok {
@@ -106,6 +114,48 @@ func (v blockchainBackfillView) parentHash(hash common.Hash) common.Hash {
 		return common.Hash{}
 	}
 	return header.ParentHash
+}
+
+func (v blockchainBackfillView) lastPreHvmBlock() (uint64, common.Hash) {
+	genesis := rawdb.ReadCanonicalHash(v.db, 0)
+	if v.config == nil || v.config.Hvm0Time == nil {
+		return 0, genesis
+	}
+	// preHvm reports whether the canonical block at n exists and is from before activation. The check reads
+	// the header of that exact hash, so the answer holds for the returned block even if the chain changes
+	// during the search. Block timestamps only increase, so every ancestor of a pre-activation block is also
+	// pre-activation, and none of them references a BTC block.
+	preHvm := func(n uint64) (common.Hash, bool) {
+		hash := rawdb.ReadCanonicalHash(v.db, n)
+		if hash == (common.Hash{}) {
+			return hash, false
+		}
+		header := rawdb.ReadHeader(v.db, hash, n)
+		return hash, header != nil && !v.config.IsHvm0(header.Time)
+	}
+	if _, ok := preHvm(0); !ok {
+		return 0, genesis // active from genesis
+	}
+	head, ok := rawdb.ReadHeaderNumber(v.db, rawdb.ReadHeadBlockHash(v.db))
+	if !ok {
+		return 0, genesis
+	}
+	// Binary search for the highest pre-activation canonical block in [0, head]. Invariant: lo is
+	// pre-activation and the answer is in [lo, hi].
+	lo, hi := uint64(0), head
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if _, ok := preHvm(mid); ok {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	hash, ok := preHvm(lo)
+	if !ok {
+		return 0, genesis // the chain changed under the search
+	}
+	return lo, hash
 }
 
 func (v blockchainBackfillView) headerNumber(hash common.Hash) (uint64, bool) {
@@ -187,12 +237,15 @@ func btcHashesReferencedByBlock(block *types.Block) ([]common.Hash, error) {
 // It is stored as a hash rather than a number because finalized blocks can still be replaced: SetHead can
 // rewind below the finalized block (clearing finality), after which different blocks are imported at the
 // same heights and finalized again. A stored number would silently skip the replaced blocks. Each round
-// therefore checks that the stored hash is still the canonical block at its height, and if it is not, the
-// scan restarts from genesis.
+// therefore checks that the stored hash is still the canonical block at its height. If it is not, the scan
+// starts over at the last block before hVM Phase 0 activation (see scanOrigin). Nothing below that block
+// references a BTC block, so it does not need scanning.
 //
 // lastBTCConfirmedL2Block never exceeds the finalized L2 block: if the finalized block moves backwards, or a
 // stored value is ahead of the current finalized block, it is clamped down to finalized. It is likewise
 // clamped down to the head: after an unclean shutdown the head can be repaired to below the finalized block.
+// The clamp moves to the confirmed block's own ancestor at that height, not to whatever block is canonical
+// there, since the chain may have been rewound and replaced in between (see clampToAncestor).
 // No scanning happens while no finalized block is known.
 //
 // A round never takes the node down: a panic in it (the callbacks reach into the chain database and the TBC
@@ -270,19 +323,37 @@ func (b *btcBackfiller) loop() {
 
 // readLastBTCConfirmedL2Block resolves the stored hash of lastBTCConfirmedL2Block to its number and hash. If
 // nothing is stored, or the stored block is no longer the canonical block at its height (the chain was
-// rewound or reorged past it), it returns genesis, so the scan starts over. stored is the raw value read from
-// the database (zero hash if none), for the caller to decide whether to write. The caller must hold b.dbMu.
+// rewound or reorged past it), it returns scanOrigin, so the scan starts over at the last pre-hVM block.
+// stored is the raw value read from the database (zero hash if none), for the caller to decide whether to
+// write. The caller must hold b.dbMu.
 func (b *btcBackfiller) readLastBTCConfirmedL2Block() (number uint64, hash, stored common.Hash) {
 	stored = rawdb.ReadLastBTCConfirmedL2BlockHash(b.db)
 	if stored == (common.Hash{}) {
-		return 0, b.chain.canonicalHash(0), stored
+		number, hash = b.scanOrigin()
+		return number, hash, stored
 	}
 	if n, ok := b.chain.headerNumber(stored); ok && b.chain.canonicalHash(n) == stored {
 		return n, stored, stored
 	}
-	log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block is no longer canonical, restarting the scan from genesis",
-		"hash", stored)
-	return 0, b.chain.canonicalHash(0), stored
+	number, hash = b.scanOrigin()
+	log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block is no longer canonical, restarting the scan at the last pre-hVM block",
+		"hash", stored, "restartAt", number+1)
+	return number, hash, stored
+}
+
+// scanOrigin returns the lastBTCConfirmedL2Block value a scan that starts over begins from: the parent of
+// the last pre-hVM block, so the first block the scan reads is the last pre-hVM block itself. It is genesis
+// if hVM is active from genesis (or not configured), or if the parent is not available locally.
+func (b *btcBackfiller) scanOrigin() (uint64, common.Hash) {
+	n, hash := b.chain.lastPreHvmBlock()
+	if n == 0 {
+		return 0, hash
+	}
+	parent := b.chain.parentHash(hash)
+	if parent == (common.Hash{}) {
+		return 0, b.chain.canonicalHash(0)
+	}
+	return n - 1, parent
 }
 
 // writeLastBTCConfirmedL2Block stores the hash of lastBTCConfirmedL2Block in the database. The caller must
@@ -292,7 +363,7 @@ func (b *btcBackfiller) writeLastBTCConfirmedL2Block(hash common.Hash) {
 }
 
 // currentLastBTCConfirmedL2Block returns the number of lastBTCConfirmedL2Block as resolved from the database
-// (0 if nothing is stored or the stored block is no longer canonical).
+// (the last pre-hVM block if nothing is stored or the stored block is no longer canonical).
 func (b *btcBackfiller) currentLastBTCConfirmedL2Block() uint64 {
 	b.dbMu.Lock()
 	defer b.dbMu.Unlock()
@@ -351,13 +422,33 @@ func (b *btcBackfiller) advance(fin uint64) (uint64, []common.Hash, error) {
 	if limit := min(fin, b.chain.headNumber()); last > limit {
 		log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block above the finalized block or the head, clamping",
 			"from", last, "to", limit, "finalized", fin)
-		last, lastHash = limit, b.chain.canonicalHash(limit)
+		last, lastHash = b.clampToAncestor(last, lastHash, limit)
 	}
 	last, lastHash, missing, err := b.getNextMissingBtcBlocks(last, lastHash, fin)
 	if lastHash != stored {
 		b.writeLastBTCConfirmedL2Block(lastHash)
 	}
 	return last, missing, err
+}
+
+// clampToAncestor returns the ancestor at height limit of the confirmed block (number, hash), found by
+// following parent hashes from it. It does not use the canonical hash at limit. dbMu does not hold off chain
+// writes, so between the canonicality check in readLastBTCConfirmedL2Block and the clamp the chain can be
+// rewound and different blocks imported. The canonical block at limit may then be a replacement whose
+// ancestors above the rewind point were never scanned. Storing it would pass every later canonicality check
+// and skip those blocks for good. An ancestor of a confirmed block is itself confirmed. If it is no longer
+// canonical, the scan's parent check fails, and the next round's canonicality check restarts the scan. If
+// the ancestry cannot be followed (a rewind deleted the blocks), the scan restarts at the last pre-hVM block.
+func (b *btcBackfiller) clampToAncestor(number uint64, hash common.Hash, limit uint64) (uint64, common.Hash) {
+	for ; number > limit; number-- {
+		if hash = b.chain.parentHash(hash); hash == (common.Hash{}) {
+			origin, originHash := b.scanOrigin()
+			log.Warn("hVM BTC backfill: ancestry of lastBTCConfirmedL2Block not available, restarting the scan at the last pre-hVM block",
+				"missingParentOf", number, "restartAt", origin+1)
+			return origin, originHash
+		}
+	}
+	return number, hash
 }
 
 // getNextMissingBtcBlocks scans forward from the block after from (whose hash is fromHash), advancing over

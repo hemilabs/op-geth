@@ -50,6 +50,7 @@ type fakeBackfillChain struct {
 	onBtcRefs func(n uint64)           // optional hook invoked inside btcRefs (e.g. to panic or close quit)
 	onHead    func()                   // optional hook invoked inside headNumber (e.g. to panic)
 	parents   map[common.Hash]common.Hash
+	preHvm    uint64 // number returned by lastPreHvmBlock (default genesis)
 }
 
 func newFakeBackfillChain(head uint64) *fakeBackfillChain {
@@ -108,6 +109,10 @@ func (c *fakeBackfillChain) parentHash(h common.Hash) common.Hash {
 		return l2Hash(n - 1) // default blocks form the original chain
 	}
 	return common.Hash{}
+}
+
+func (c *fakeBackfillChain) lastPreHvmBlock() (uint64, common.Hash) {
+	return c.preHvm, c.canonicalHash(c.preHvm)
 }
 
 func (c *fakeBackfillChain) headerNumber(h common.Hash) (uint64, bool) {
@@ -965,5 +970,175 @@ func TestBtcBackfillReorgMidScanStops(t *testing.T) {
 	h.expect(t, 100)
 	if h.chain.reads[40] != 2 {
 		t.Fatalf("replacement block 40 not scanned: reads[40]=%d", h.chain.reads[40])
+	}
+}
+
+// The chain is rewound and replaced between the canonicality check of the stored value and the clamp: stored
+// block 100 passes the check, then SetHead(39) and an import of replacement blocks 40..60 leave the head at 60.
+// The clamp must move to old block 60, the ancestor of the confirmed block. It must not move to the canonical
+// replacement block 60. Storing the replacement would pass every later canonicality check and skip replacement
+// blocks 40..60 for good.
+func TestBtcBackfillClampRacesRewindUsesAncestor(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.tick(t)
+	h.expect(t, 100)
+
+	// One of the never-scanned replacement blocks references a BTC block the node does not have.
+	missing := btcHash(7000)
+	raced := false
+	h.chain.onHead = func() {
+		if raced {
+			return
+		}
+		raced = true
+		h.chain.head = 60
+		for n := uint64(40); n <= 60; n++ {
+			h.chain.setHash(n, reorgHash(n))
+		}
+		h.chain.refs[50] = []common.Hash{missing}
+	}
+
+	h.tick(t)
+	stored, _ := h.stored()
+	if stored == reorgHash(60) {
+		t.Fatal("clamp adopted the unscanned replacement block 60")
+	}
+	if stored != l2Hash(60) {
+		t.Fatalf("stored %x, want old block 60 %x", stored, l2Hash(60))
+	}
+
+	// Old block 60 is not canonical: the scan restarts from genesis and finds the missing BTC block in
+	// replacement block 50.
+	h.tick(t)
+	h.expect(t, 49)
+	if len(h.requested) != 1 || h.requested[0] != missing {
+		t.Fatalf("requested %v, want [%x]", h.requested, missing)
+	}
+}
+
+// If the ancestry of the stored block cannot be followed down to the clamp height (a rewind deleted the
+// blocks), the clamp does not trust the canonical block there: the scan restarts from genesis.
+func TestBtcBackfillClampWithoutAncestryRestarts(t *testing.T) {
+	stranded := common.Hash{0xee, 0x01}
+	db := rawdb.NewMemoryDatabase()
+	rawdb.WriteLastBTCConfirmedL2BlockHash(db, stranded)
+	h := newBackfillHarnessWithDB(db, 60, 100) // head 60 below finalized 100
+	h.fill()
+	h.chain.hashes[100] = stranded
+	h.chain.numbers[stranded] = 100
+	h.chain.parents[stranded] = common.Hash{} // parent not available locally
+
+	h.tick(t)
+	h.expect(t, 60)
+	if h.chain.reads[1] != 1 {
+		t.Fatalf("scan did not restart from genesis: reads[1]=%d", h.chain.reads[1])
+	}
+}
+
+// Whenever the scan starts over (nothing stored, stored hash no longer canonical, or clamp ancestry lost) it
+// starts at the last pre-hVM block, never at genesis: the first block it reads is the last pre-hVM block.
+func TestBtcBackfillStartsAtLastPreHvmBlock(t *testing.T) {
+	// Fresh start.
+	h := newBackfillHarness(200, 100)
+	h.chain.preHvm = 30
+	h.fill()
+	h.tick(t)
+	h.expect(t, 100)
+	for n := range h.chain.reads {
+		if n < 30 {
+			t.Fatalf("L2 block %d below the last pre-hVM block scanned on a fresh start", n)
+		}
+	}
+	if h.chain.reads[30] != 1 {
+		t.Fatalf("last pre-hVM block not scanned: reads[30]=%d", h.chain.reads[30])
+	}
+
+	// The stored hash is no longer canonical: the rescan also starts at the last pre-hVM block.
+	for n := uint64(50); n <= 200; n++ {
+		h.chain.setHash(n, reorgHash(n))
+	}
+	h.tick(t)
+	h.expect(t, 100)
+	if h.chain.reads[30] != 2 || h.chain.reads[29] != 0 {
+		t.Fatalf("rescan did not restart at the last pre-hVM block: reads[29]=%d reads[30]=%d", h.chain.reads[29], h.chain.reads[30])
+	}
+
+	// Clamp ancestry lost: restart at the last pre-hVM block too.
+	stranded := common.Hash{0xee, 0x02}
+	db := rawdb.NewMemoryDatabase()
+	rawdb.WriteLastBTCConfirmedL2BlockHash(db, stranded)
+	h2 := newBackfillHarnessWithDB(db, 60, 100)
+	h2.chain.preHvm = 30
+	h2.fill()
+	h2.chain.hashes[100] = stranded
+	h2.chain.numbers[stranded] = 100
+	h2.chain.parents[stranded] = common.Hash{}
+	h2.tick(t)
+	h2.expect(t, 60)
+	if h2.chain.reads[29] != 0 || h2.chain.reads[30] != 1 {
+		t.Fatalf("clamp restart did not begin at the last pre-hVM block: reads[29]=%d reads[30]=%d", h2.chain.reads[29], h2.chain.reads[30])
+	}
+}
+
+// The last pre-hVM block may be above the finalized block (activation not yet finalized): the starting point
+// is clamped down to finalized along its own ancestry, and nothing is scanned.
+func TestBtcBackfillLastPreHvmAboveFinalized(t *testing.T) {
+	h := newBackfillHarness(200, 20)
+	h.chain.preHvm = 30
+	h.fill()
+	h.tick(t)
+	h.expect(t, 20)
+	if len(h.chain.reads) != 0 {
+		t.Fatalf("scanned pre-hVM blocks: %v", h.chain.reads)
+	}
+}
+
+// The production view finds the last pre-hVM block by binary search over canonical headers in the database.
+func TestBtcBackfillViewLastPreHvmBlock(t *testing.T) {
+	const activation = uint64(1000)
+	// writeChain writes canonical headers 0..head, with block activationBlock the first at activation time
+	// (activationBlock > head means the chain has not reached activation yet).
+	writeChain := func(head, activationBlock uint64) (ethdb.Database, []common.Hash) {
+		db := rawdb.NewMemoryDatabase()
+		var hashes []common.Hash
+		parent := common.Hash{}
+		for n := uint64(0); n <= head; n++ {
+			time := activation - 100 + n // pre-activation
+			if n >= activationBlock {
+				time = activation + n
+			}
+			header := &types.Header{Number: new(big.Int).SetUint64(n), Time: time, ParentHash: parent, Difficulty: big.NewInt(0)}
+			rawdb.WriteHeader(db, header)
+			rawdb.WriteCanonicalHash(db, header.Hash(), n)
+			hashes = append(hashes, header.Hash())
+			parent = header.Hash()
+		}
+		rawdb.WriteHeadBlockHash(db, parent)
+		return db, hashes
+	}
+	act := activation
+	cfg := &params.ChainConfig{Hvm0Time: &act}
+
+	for _, tc := range []struct {
+		name           string
+		head, actBlock uint64
+		config         *params.ChainConfig
+		wantNumber     uint64
+	}{
+		{"activation mid-chain", 50, 17, cfg, 16},
+		{"activation at block 1", 50, 1, cfg, 0},
+		{"activation at genesis", 50, 0, cfg, 0},
+		{"activation at head", 50, 50, cfg, 49},
+		{"not yet activated", 50, 51, cfg, 50},
+		{"no hVM config", 50, 17, &params.ChainConfig{}, 0},
+		{"no chain config", 50, 17, nil, 0},
+	} {
+		db, hashes := writeChain(tc.head, tc.actBlock)
+		v := blockchainBackfillView{db: db, config: tc.config}
+		n, hash := v.lastPreHvmBlock()
+		if n != tc.wantNumber || hash != hashes[tc.wantNumber] {
+			t.Errorf("%s: lastPreHvmBlock = %d (%x), want %d (%x)", tc.name, n, hash, tc.wantNumber, hashes[tc.wantNumber])
+		}
 	}
 }
