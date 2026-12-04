@@ -64,6 +64,8 @@ type btcBackfillChain interface {
 	// children. It returns an error if the refs cannot be determined: the block (or its body) is not
 	// available locally, or its BtcAttr data cannot be decoded.
 	btcRefs(number uint64) (hashes []common.Hash, err error)
+
+	parentHash(common.Hash) common.Hash
 }
 
 // blockchainBackfillView adapts *core.BlockChain to btcBackfillChain.
@@ -92,6 +94,15 @@ func (v blockchainBackfillView) finalizedNumber() (uint64, bool) {
 
 func (v blockchainBackfillView) canonicalHash(number uint64) common.Hash {
 	return v.bc.GetCanonicalHash(number)
+}
+
+func (v blockchainBackfillView) parentHash(hash common.Hash) common.Hash {
+	block := v.bc.GetBlockByHash(hash)
+	if block == nil {
+		return common.Hash{}
+	}
+
+	return block.ParentHash()
 }
 
 func (v blockchainBackfillView) headerNumber(hash common.Hash) (uint64, bool) {
@@ -375,6 +386,9 @@ func (b *btcBackfiller) getNextMissingBtcBlocks(from uint64, fromHash common.Has
 		}
 		next := last + 1
 		nextHash := b.chain.canonicalHash(next)
+		if b.chain.parentHash(next) != lastHash {
+			return last, lastHash, nil, fmt.Errorf("next number's parent unexpected, reorg likely")
+		}
 		log.Trace("hVM BTC backfill: checking L2 block for BTC blocks", "number", next, "hash", nextHash)
 		refs, err := b.chain.btcRefs(next)
 		if err != nil {
