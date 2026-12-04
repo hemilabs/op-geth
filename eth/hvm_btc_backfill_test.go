@@ -930,3 +930,25 @@ func TestBtcRequestFanOutStopsWhenDone(t *testing.T) {
 		t.Fatal("fan-out attempted a send although done was closed")
 	}
 }
+
+func TestBtcBackfillReorgMidScanStops(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.chain.onBtcRefs = func(n uint64) {
+		if n == 50 {
+			h.chain.onBtcRefs = nil
+			for m := uint64(40); m <= 200; m++ {
+				h.chain.setHash(m, reorgHash(m))
+			}
+		}
+	}
+	if err := h.b.tick(); err == nil {
+		t.Fatal("want an error when the chain reorgs mid-scan")
+	}
+	h.expect(t, 50) // nothing from the replacement chain stored
+	h.tick(t)       // stored hash (old 50) is no longer canonical: restart, rescan replacements
+	h.expect(t, 100)
+	if h.chain.reads[40] != 2 {
+		t.Fatalf("replacement block 40 not scanned: reads[40]=%d", h.chain.reads[40])
+	}
+}
