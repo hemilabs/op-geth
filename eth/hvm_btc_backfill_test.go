@@ -48,7 +48,7 @@ type fakeBackfillChain struct {
 	reads     map[uint64]int           // btcRefs call count per L2 block
 	onBtcRefs func(n uint64)           // optional hook invoked inside btcRefs (e.g. to panic or close quit)
 	onHead    func()                   // optional hook invoked inside headNumber (e.g. to panic)
-	parents map[common.Hash]common.Hash
+	parents   map[common.Hash]common.Hash
 }
 
 func newFakeBackfillChain(head uint64) *fakeBackfillChain {
