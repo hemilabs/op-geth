@@ -57,6 +57,9 @@ type btcBackfillChain interface {
 	finalizedNumber() (uint64, bool)
 	// canonicalHash returns the canonical hash at number (zero hash if unknown).
 	canonicalHash(number uint64) common.Hash
+	// headerNumber returns the number of the L2 block with the given hash, or ok=false if no such block is
+	// known locally (e.g. it was deleted by a rewind).
+	headerNumber(hash common.Hash) (number uint64, ok bool)
 	// btcRefs returns the BTC block hashes referenced by the canonical L2 block at number, parents before
 	// children. It returns an error if the refs cannot be determined: the block (or its body) is not
 	// available locally, or its BtcAttr data cannot be decoded.
@@ -89,6 +92,10 @@ func (v blockchainBackfillView) finalizedNumber() (uint64, bool) {
 
 func (v blockchainBackfillView) canonicalHash(number uint64) common.Hash {
 	return v.bc.GetCanonicalHash(number)
+}
+
+func (v blockchainBackfillView) headerNumber(hash common.Hash) (uint64, bool) {
+	return rawdb.ReadHeaderNumber(v.db, hash)
 }
 
 func (v blockchainBackfillView) btcRefs(number uint64) ([]common.Hash, error) {
@@ -157,17 +164,22 @@ func btcHashesReferencedByBlock(block *types.Block) ([]common.Hash, error) {
 // chain references.
 //
 // Progress is tracked as lastBTCConfirmedL2Block: the highest L2 block such that every BTC block referenced
-// by it and by all lower blocks is present. Blocks at or below it are never rescanned. It is not held in
-// memory: it lives only in the chain database (rawdb.Read/WriteLastBTCConfirmedL2Block), is read whenever
-// it is needed and written whenever it changes, so a restart resumes where the previous run left off. Every
-// read and write goes through dbMu, so a round's read-modify-write is atomic.
+// by it and by all lower blocks is present. Blocks at or below it are not rescanned while it stays canonical.
+// It is not held in memory: it lives only in the chain database, as the block's hash
+// (rawdb.Read/WriteLastBTCConfirmedL2BlockHash), is read whenever it is needed and written whenever it
+// changes, so a restart resumes where the previous run left off. Every read and write goes through dbMu, so a
+// round's read-modify-write is atomic.
 //
-// lastBTCConfirmedL2Block never exceeds the finalized L2 block: the scan only covers finalized blocks, which
-// cannot reorg, so no reorg detection is needed. If the finalized block moves backwards (e.g. a manual
-// SetHead), or a stored value is ahead of the current finalized block, it is clamped down to finalized. It is
-// likewise clamped down to the head: after an unclean shutdown the head can be repaired to below the
-// finalized block, and blocks above the head are not known to be the ones that were scanned. No scanning
-// happens while no finalized block is known.
+// It is stored as a hash rather than a number because finalized blocks can still be replaced: SetHead can
+// rewind below the finalized block (clearing finality), after which different blocks are imported at the
+// same heights and finalized again. A stored number would silently skip the replaced blocks. Each round
+// therefore checks that the stored hash is still the canonical block at its height, and if it is not, the
+// scan restarts from genesis.
+//
+// lastBTCConfirmedL2Block never exceeds the finalized L2 block: if the finalized block moves backwards, or a
+// stored value is ahead of the current finalized block, it is clamped down to finalized. It is likewise
+// clamped down to the head: after an unclean shutdown the head can be repaired to below the finalized block.
+// No scanning happens while no finalized block is known.
 //
 // A round never takes the node down: a panic in it (the callbacks reach into the chain database and the TBC
 // store) is recovered and reported as the round's error, with the lock released.
@@ -242,25 +254,36 @@ func (b *btcBackfiller) loop() {
 	}
 }
 
-// readLastBTCConfirmedL2Block returns lastBTCConfirmedL2Block from the database (0 if not stored). The
-// caller must hold b.dbMu.
-func (b *btcBackfiller) readLastBTCConfirmedL2Block() uint64 {
-	if stored := rawdb.ReadLastBTCConfirmedL2Block(b.db); stored != nil {
-		return *stored
+// readLastBTCConfirmedL2Block resolves the stored hash of lastBTCConfirmedL2Block to its number and hash. If
+// nothing is stored, or the stored block is no longer the canonical block at its height (the chain was
+// rewound or reorged past it), it returns genesis, so the scan starts over. stored is the raw value read from
+// the database (zero hash if none), for the caller to decide whether to write. The caller must hold b.dbMu.
+func (b *btcBackfiller) readLastBTCConfirmedL2Block() (number uint64, hash, stored common.Hash) {
+	stored = rawdb.ReadLastBTCConfirmedL2BlockHash(b.db)
+	if stored == (common.Hash{}) {
+		return 0, b.chain.canonicalHash(0), stored
 	}
-	return 0
+	if n, ok := b.chain.headerNumber(stored); ok && b.chain.canonicalHash(n) == stored {
+		return n, stored, stored
+	}
+	log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block is no longer canonical, restarting the scan from genesis",
+		"hash", stored)
+	return 0, b.chain.canonicalHash(0), stored
 }
 
-// writeLastBTCConfirmedL2Block stores lastBTCConfirmedL2Block in the database. The caller must hold b.dbMu.
-func (b *btcBackfiller) writeLastBTCConfirmedL2Block(n uint64) {
-	rawdb.WriteLastBTCConfirmedL2Block(b.db, n)
+// writeLastBTCConfirmedL2Block stores the hash of lastBTCConfirmedL2Block in the database. The caller must
+// hold b.dbMu.
+func (b *btcBackfiller) writeLastBTCConfirmedL2Block(hash common.Hash) {
+	rawdb.WriteLastBTCConfirmedL2BlockHash(b.db, hash)
 }
 
-// currentLastBTCConfirmedL2Block reads lastBTCConfirmedL2Block from the database.
+// currentLastBTCConfirmedL2Block returns the number of lastBTCConfirmedL2Block as resolved from the database
+// (0 if nothing is stored or the stored block is no longer canonical).
 func (b *btcBackfiller) currentLastBTCConfirmedL2Block() uint64 {
 	b.dbMu.Lock()
 	defer b.dbMu.Unlock()
-	return b.readLastBTCConfirmedL2Block()
+	n, _, _ := b.readLastBTCConfirmedL2Block()
+	return n
 }
 
 // tick runs one backfill round: find the first L2 block with missing BTC blocks and request all of them.
@@ -310,33 +333,32 @@ func (b *btcBackfiller) advance(fin uint64) (uint64, []common.Hash, error) {
 	b.dbMu.Lock()
 	defer b.dbMu.Unlock()
 
-	stored := b.readLastBTCConfirmedL2Block()
-	last := stored
+	last, lastHash, stored := b.readLastBTCConfirmedL2Block()
 	if limit := min(fin, b.chain.headNumber()); last > limit {
 		log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block above the finalized block or the head, clamping",
 			"from", last, "to", limit, "finalized", fin)
-		last = limit
+		last, lastHash = limit, b.chain.canonicalHash(limit)
 	}
-	last, missing, err := b.getNextMissingBtcBlocks(last, fin)
-	if last != stored {
-		b.writeLastBTCConfirmedL2Block(last)
+	last, lastHash, missing, err := b.getNextMissingBtcBlocks(last, lastHash, fin)
+	if lastHash != stored {
+		b.writeLastBTCConfirmedL2Block(lastHash)
 	}
 	return last, missing, err
 }
 
-// getNextMissingBtcBlocks scans forward from last+1, advancing over every L2 block whose referenced BTC
-// blocks are all present, and returns the new lastBTCConfirmedL2Block together with every (deduplicated)
-// referenced BTC block hash the TBC full node does not have from the first L2 block that has any missing
-// (nil if none). The scan never goes past the finalized block fin (or the head, if lower) and reads at most
-// btcBackfillBlocksPerTick L2 blocks per call. It does not touch the database; the caller persists the
-// returned value.
+// getNextMissingBtcBlocks scans forward from the block after from (whose hash is fromHash), advancing over
+// every L2 block whose referenced BTC blocks are all present, and returns the new lastBTCConfirmedL2Block
+// (number and hash) together with every (deduplicated) referenced BTC block hash the TBC full node does not
+// have from the first L2 block that has any missing (nil if none). The scan never goes past the finalized
+// block fin (or the head, if lower) and reads at most btcBackfillBlocksPerTick L2 blocks per call. It does not
+// touch the database; the caller persists the returned value.
 //
 // If the BTC refs of an L2 block cannot be read, it returns an error along with the progress made up to
 // the block just below it: that block cannot be marked confirmed and is retried next round. A panic while
 // reading a block is reported the same way, so that a block which panics every round does not also throw
 // away the progress made below it every round.
-func (b *btcBackfiller) getNextMissingBtcBlocks(from, fin uint64) (last uint64, missing []common.Hash, err error) {
-	last = from
+func (b *btcBackfiller) getNextMissingBtcBlocks(from uint64, fromHash common.Hash, fin uint64) (last uint64, lastHash common.Hash, missing []common.Hash, err error) {
+	last, lastHash = from, fromHash
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("hVM BTC backfill: recovered from panic in scan", "l2Number", last+1, "panic", r, "stack", string(debug.Stack()))
@@ -348,7 +370,7 @@ func (b *btcBackfiller) getNextMissingBtcBlocks(from, fin uint64) (last uint64, 
 	for scanned := 0; last < limit && scanned < btcBackfillBlocksPerTick; scanned++ {
 		select {
 		case <-b.quit:
-			return last, nil, nil
+			return last, lastHash, nil, nil
 		default:
 		}
 		next := last + 1
@@ -356,7 +378,7 @@ func (b *btcBackfiller) getNextMissingBtcBlocks(from, fin uint64) (last uint64, 
 		log.Trace("hVM BTC backfill: checking L2 block for BTC blocks", "number", next, "hash", nextHash)
 		refs, err := b.chain.btcRefs(next)
 		if err != nil {
-			return last, nil, fmt.Errorf("read BTC refs of L2 block %d (%s): %w", next, nextHash, err)
+			return last, lastHash, nil, fmt.Errorf("read BTC refs of L2 block %d (%s): %w", next, nextHash, err)
 		}
 		var missing []common.Hash
 		seen := make(map[common.Hash]struct{}, len(refs))
@@ -377,9 +399,9 @@ func (b *btcBackfiller) getNextMissingBtcBlocks(from, fin uint64) (last uint64, 
 		if len(missing) > 0 {
 			log.Info("hVM BTC backfill: L2 block references missing BTC blocks, fetching from peers",
 				"l2Number", next, "l2Hash", nextHash, "count", len(missing), "missing", missing)
-			return last, missing, nil
+			return last, lastHash, missing, nil
 		}
-		last = next
+		last, lastHash = next, nextHash
 	}
-	return last, nil, nil
+	return last, lastHash, nil, nil
 }

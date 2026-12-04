@@ -289,22 +289,22 @@ func DeleteTxIndexTail(db ethdb.KeyValueWriter) {
 	}
 }
 
-// ReadLastBTCConfirmedL2Block retrieves the highest L2 block such that every BTC block referenced by it and
-// by all lower L2 blocks is present in the TBC full node. Returns nil if not stored.
-func ReadLastBTCConfirmedL2Block(db ethdb.KeyValueReader) *uint64 {
-	data, _ := db.Get(lastBTCConfirmedL2BlockKey)
-	if len(data) != 8 {
-		return nil
+// ReadLastBTCConfirmedL2BlockHash retrieves the hash of the highest L2 block such that every BTC block
+// referenced by it and by all lower L2 blocks is present in the TBC full node. Returns the zero hash if not
+// stored.
+func ReadLastBTCConfirmedL2BlockHash(db ethdb.KeyValueReader) common.Hash {
+	data, _ := db.Get(lastBTCConfirmedL2BlockHashKey)
+	if len(data) != common.HashLength {
+		return common.Hash{}
 	}
-	number := binary.BigEndian.Uint64(data)
-	return &number
+	return common.BytesToHash(data)
 }
 
-// WriteLastBTCConfirmedL2Block stores the highest L2 block such that every BTC block referenced by it and by
-// all lower L2 blocks is present in the TBC full node.
-func WriteLastBTCConfirmedL2Block(db ethdb.KeyValueWriter, number uint64) {
-	if err := db.Put(lastBTCConfirmedL2BlockKey, encodeBlockNumber(number)); err != nil {
-		log.Crit("Failed to store the last BTC-confirmed L2 block", "err", err)
+// WriteLastBTCConfirmedL2BlockHash stores the hash of the highest L2 block such that every BTC block
+// referenced by it and by all lower L2 blocks is present in the TBC full node.
+func WriteLastBTCConfirmedL2BlockHash(db ethdb.KeyValueWriter, hash common.Hash) {
+	if err := db.Put(lastBTCConfirmedL2BlockHashKey, hash.Bytes()); err != nil {
+		log.Crit("Failed to store the last BTC-confirmed L2 block hash", "err", err)
 	}
 }
 

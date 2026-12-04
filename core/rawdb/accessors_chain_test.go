@@ -984,17 +984,16 @@ func TestHeadersRLPStorage(t *testing.T) {
 	checkSequence(1, 2)    // Genesis + block 1
 }
 
-// Tests storage and retrieval of the last BTC-confirmed L2 block (hVM BTC backfill progress).
-func TestLastBTCConfirmedL2BlockStorage(t *testing.T) {
+// Tests storage and retrieval of the last BTC-confirmed L2 block hash (hVM BTC backfill progress).
+func TestLastBTCConfirmedL2BlockHashStorage(t *testing.T) {
 	db := NewMemoryDatabase()
-	if got := ReadLastBTCConfirmedL2Block(db); got != nil {
-		t.Fatalf("unexpected value in empty db: %d", *got)
+	if got := ReadLastBTCConfirmedL2BlockHash(db); got != (common.Hash{}) {
+		t.Fatalf("unexpected value in empty db: %x", got)
 	}
-	for _, want := range []uint64{0, 42, math.MaxUint64} {
-		WriteLastBTCConfirmedL2Block(db, want)
-		got := ReadLastBTCConfirmedL2Block(db)
-		if got == nil || *got != want {
-			t.Fatalf("read %v, want %d", got, want)
+	for _, want := range []common.Hash{{}, {0x42}, common.MaxHash} {
+		WriteLastBTCConfirmedL2BlockHash(db, want)
+		if got := ReadLastBTCConfirmedL2BlockHash(db); got != want {
+			t.Fatalf("read %x, want %x", got, want)
 		}
 	}
 }

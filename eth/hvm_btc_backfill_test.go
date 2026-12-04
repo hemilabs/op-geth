@@ -41,7 +41,8 @@ import (
 type fakeBackfillChain struct {
 	head      uint64
 	finalized *uint64
-	hashes    map[uint64]common.Hash   // canonical hash overrides; default derived from number
+	hashes    map[uint64]common.Hash   // canonical hash overrides (set with setHash); default l2Hash(number)
+	numbers   map[common.Hash]uint64   // number of every block ever given an override hash
 	refs      map[uint64][]common.Hash // BTC refs per L2 block
 	errs      map[uint64]error         // btcRefs error per L2 block
 	reads     map[uint64]int           // btcRefs call count per L2 block
@@ -51,12 +52,27 @@ type fakeBackfillChain struct {
 
 func newFakeBackfillChain(head uint64) *fakeBackfillChain {
 	return &fakeBackfillChain{
-		head:   head,
-		hashes: make(map[uint64]common.Hash),
-		refs:   make(map[uint64][]common.Hash),
-		errs:   make(map[uint64]error),
-		reads:  make(map[uint64]int),
+		head:    head,
+		hashes:  make(map[uint64]common.Hash),
+		numbers: make(map[common.Hash]uint64),
+		refs:    make(map[uint64][]common.Hash),
+		errs:    make(map[uint64]error),
+		reads:   make(map[uint64]int),
 	}
+}
+
+// l2Hash is the default hash of the fake L2 block at n: n+1 in the low bytes, so it is never zero.
+func l2Hash(n uint64) common.Hash {
+	var h common.Hash
+	binary.BigEndian.PutUint64(h[24:], n+1)
+	return h
+}
+
+// setHash makes h the canonical hash at n, as a rewind followed by replacement blocks would. The hash it
+// replaces stays known (headerNumber still resolves it) but is no longer canonical.
+func (c *fakeBackfillChain) setHash(n uint64, h common.Hash) {
+	c.hashes[n] = h
+	c.numbers[h] = n
 }
 
 func (c *fakeBackfillChain) headNumber() uint64 {
@@ -77,9 +93,20 @@ func (c *fakeBackfillChain) canonicalHash(n uint64) common.Hash {
 	if h, ok := c.hashes[n]; ok {
 		return h
 	}
-	var h common.Hash
-	binary.BigEndian.PutUint64(h[24:], n+1)
-	return h
+	return l2Hash(n)
+}
+
+func (c *fakeBackfillChain) headerNumber(h common.Hash) (uint64, bool) {
+	if n, ok := c.numbers[h]; ok {
+		return n, true
+	}
+	// A default l2Hash: n+1 in the low 8 bytes, everything else zero.
+	if common.BytesToHash(h[24:]) == h {
+		if n := binary.BigEndian.Uint64(h[24:]); n > 0 {
+			return n - 1, true
+		}
+	}
+	return 0, false
 }
 
 func (c *fakeBackfillChain) btcRefs(n uint64) ([]common.Hash, error) {
@@ -138,22 +165,22 @@ func newBackfillHarnessWithDB(db ethdb.KeyValueStore, head, finalized uint64) *b
 
 func (h *backfillHarness) setFinalized(n uint64) { h.chain.finalized = &n }
 
-// stored returns the persisted lastBTCConfirmedL2Block (ok=false if none).
-func (h *backfillHarness) stored() (uint64, bool) {
-	if p := rawdb.ReadLastBTCConfirmedL2Block(h.db); p != nil {
-		return *p, true
-	}
-	return 0, false
+// stored returns the persisted lastBTCConfirmedL2Block hash (ok=false if none).
+func (h *backfillHarness) stored() (common.Hash, bool) {
+	hash := rawdb.ReadLastBTCConfirmedL2BlockHash(h.db)
+	return hash, hash != (common.Hash{})
 }
 
-// expect checks lastBTCConfirmedL2Block both through the backfiller's accessor and directly in the db.
+// expect checks lastBTCConfirmedL2Block both through the backfiller's accessor and directly in the db, where
+// it must be the hash of the current canonical block at want.
 func (h *backfillHarness) expect(t *testing.T, want uint64) {
 	t.Helper()
 	if got := h.b.currentLastBTCConfirmedL2Block(); got != want {
 		t.Fatalf("lastBTCConfirmedL2Block = %d, want %d", got, want)
 	}
-	if got, ok := h.stored(); !ok || got != want {
-		t.Fatalf("stored lastBTCConfirmedL2Block = %d (present=%v), want %d", got, ok, want)
+	if got, ok := h.stored(); !ok || got != h.chain.canonicalHash(want) {
+		t.Fatalf("stored lastBTCConfirmedL2Block hash = %x (present=%v), want %x (block %d)",
+			got, ok, h.chain.canonicalHash(want), want)
 	}
 }
 
@@ -343,7 +370,7 @@ func TestBtcBackfillPersistsAcrossRestart(t *testing.T) {
 
 func TestBtcBackfillStoredAboveFinalizedClamped(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
-	rawdb.WriteLastBTCConfirmedL2Block(db, 500)
+	rawdb.WriteLastBTCConfirmedL2BlockHash(db, l2Hash(500))
 	h := newBackfillHarnessWithDB(db, 1000, 100)
 	h.fill()
 	if got := h.b.currentLastBTCConfirmedL2Block(); got != 500 {
@@ -465,7 +492,7 @@ func TestBtcBackfillReadsProgressFromDB(t *testing.T) {
 	h.tick(t)
 	h.expect(t, 100)
 
-	rawdb.WriteLastBTCConfirmedL2Block(h.db, 50)
+	rawdb.WriteLastBTCConfirmedL2BlockHash(h.db, l2Hash(50))
 	if got := h.b.currentLastBTCConfirmedL2Block(); got != 50 {
 		t.Fatalf("lastBTCConfirmedL2Block = %d, want 50 (read from db)", got)
 	}
@@ -586,7 +613,7 @@ func TestBtcBackfillQuitInterruptsScan(t *testing.T) {
 // known to be the ones that were scanned.
 func TestBtcBackfillStoredAboveHeadClamped(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
-	rawdb.WriteLastBTCConfirmedL2Block(db, 90)
+	rawdb.WriteLastBTCConfirmedL2BlockHash(db, l2Hash(90))
 	h := newBackfillHarnessWithDB(db, 60, 100) // head 60 below finalized 100
 	h.fill()
 	h.tick(t)
@@ -599,6 +626,71 @@ func TestBtcBackfillStoredAboveHeadClamped(t *testing.T) {
 	h.expect(t, 100)
 	if h.chain.reads[61] != 1 || h.chain.reads[90] != 1 {
 		t.Fatalf("blocks above the repaired head were not rescanned: reads[61]=%d reads[90]=%d", h.chain.reads[61], h.chain.reads[90])
+	}
+}
+
+// reorgHash is the hash of the replacement L2 block at n in the rewind tests.
+func reorgHash(n uint64) common.Hash {
+	h := l2Hash(n)
+	h[0] = 0xcc
+	return h
+}
+
+// A rewind below the finalized block clears finality (SetHead calls SetFinalized(nil)), so no round sees the
+// finalized block move backwards. Different blocks are then imported at the rewound heights and finalized
+// past the old progress. The stored hash is no longer canonical, so the scan restarts from genesis and finds
+// the missing BTC block that a replacement block below the old progress references.
+func TestBtcBackfillRewindBelowFinalizedRescans(t *testing.T) {
+	h := newBackfillHarness(200, 100)
+	h.fill()
+	h.tick(t)
+	h.expect(t, 100)
+	oldHash := h.chain.canonicalHash(100)
+
+	// SetHead(60): finality cleared, so rounds do nothing.
+	h.chain.finalized = nil
+	h.tick(t)
+
+	// Replacement blocks 61..200, one of which (80) references a BTC block the node does not have; then a
+	// new finalized block above the old progress.
+	for n := uint64(61); n <= 200; n++ {
+		h.chain.setHash(n, reorgHash(n))
+	}
+	missing := btcHash(5000)
+	h.chain.refs[80] = []common.Hash{missing}
+	h.setFinalized(120)
+
+	h.tick(t)
+	h.expect(t, 79)
+	if len(h.requested) != 1 || h.requested[0] != missing {
+		t.Fatalf("requested %v, want [%x]", h.requested, missing)
+	}
+	if h.chain.reads[1] != 2 {
+		t.Fatalf("scan did not restart from genesis: reads[1]=%d", h.chain.reads[1])
+	}
+	if stored, _ := h.stored(); stored == oldHash {
+		t.Fatal("old, no longer canonical hash still stored")
+	}
+
+	h.have[missing] = true
+	h.tick(t)
+	h.expect(t, 120)
+}
+
+// A stored hash that the chain does not know at all (e.g. the rewind deleted the block) also restarts the
+// scan from genesis.
+func TestBtcBackfillUnknownStoredHashRestarts(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	rawdb.WriteLastBTCConfirmedL2BlockHash(db, common.Hash{0xde, 0xad})
+	h := newBackfillHarnessWithDB(db, 200, 100)
+	h.fill()
+	if got := h.b.currentLastBTCConfirmedL2Block(); got != 0 {
+		t.Fatalf("lastBTCConfirmedL2Block for an unknown hash = %d, want 0", got)
+	}
+	h.tick(t)
+	h.expect(t, 100)
+	if h.chain.reads[1] != 1 {
+		t.Fatalf("scan did not start from genesis: reads[1]=%d", h.chain.reads[1])
 	}
 }
 
@@ -622,6 +714,12 @@ func TestBtcBackfillViewReadsRealDB(t *testing.T) {
 	rawdb.WriteCanonicalHash(db, block.Hash(), 7)
 	if refs, err := v.btcRefs(7); err != nil || len(refs) != 0 {
 		t.Fatalf("stored canonical block: refs=%v err=%v, want none/nil", refs, err)
+	}
+	if n, ok := v.headerNumber(block.Hash()); !ok || n != 7 {
+		t.Fatalf("headerNumber of stored block = %d, %v; want 7, true", n, ok)
+	}
+	if _, ok := v.headerNumber(common.Hash{0x77}); ok {
+		t.Fatal("headerNumber of an unknown hash: want ok=false")
 	}
 
 	headerOnly := &types.Header{Number: big.NewInt(8), ParentHash: block.Hash(), Difficulty: big.NewInt(0)}
@@ -698,8 +796,8 @@ func TestBtcBackfillRoundRecoversFromRequestPanic(t *testing.T) {
 		t.Fatal("tick returned nil although the request panicked")
 	}
 	// The state was written before the request, so nothing is lost.
-	if got := rawdb.ReadLastBTCConfirmedL2Block(db); got == nil || *got != 9 {
-		t.Fatalf("stored lastBTCConfirmedL2Block = %v, want 9", got)
+	if got := rawdb.ReadLastBTCConfirmedL2BlockHash(db); got != l2Hash(9) {
+		t.Fatalf("stored lastBTCConfirmedL2Block hash = %x, want the hash of block 9", got)
 	}
 }
 
