@@ -22,6 +22,7 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -942,11 +943,25 @@ func TestBtcBackfillReorgMidScanStops(t *testing.T) {
 			}
 		}
 	}
-	if err := h.b.tick(); err == nil {
+
+	err := h.b.tick()
+	if err == nil {
 		t.Fatal("want an error when the chain reorgs mid-scan")
 	}
-	h.expect(t, 50) // nothing from the replacement chain stored
-	h.tick(t)       // stored hash (old 50) is no longer canonical: restart, rescan replacements
+	if !strings.Contains(err.Error(), "reorged mid-scan") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Progress stops at the last block checked on the old chain; nothing from the replacement chain is stored.
+	if got, _ := h.stored(); got != l2Hash(50) {
+		t.Fatalf("stored %x, want old block 50 %x", got, l2Hash(50))
+	}
+	// The round stopped before reading any refs from the replacement chain.
+	if h.chain.reads[51] != 0 {
+		t.Fatalf("replacement block 51 was scanned in the reorged round: reads[51]=%d", h.chain.reads[51])
+	}
+
+	// The stored hash (old 50) is no longer canonical: restart from genesis and rescan the replacements.
+	h.tick(t)
 	h.expect(t, 100)
 	if h.chain.reads[40] != 2 {
 		t.Fatalf("replacement block 40 not scanned: reads[40]=%d", h.chain.reads[40])
