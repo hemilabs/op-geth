@@ -97,12 +97,15 @@ func (v blockchainBackfillView) canonicalHash(number uint64) common.Hash {
 }
 
 func (v blockchainBackfillView) parentHash(hash common.Hash) common.Hash {
-	block := v.bc.GetBlockByHash(hash)
-	if block == nil {
+	number, ok := rawdb.ReadHeaderNumber(v.db, hash)
+	if !ok {
 		return common.Hash{}
 	}
-
-	return block.ParentHash()
+	header := rawdb.ReadHeader(v.db, hash, number)
+	if header == nil {
+		return common.Hash{}
+	}
+	return header.ParentHash
 }
 
 func (v blockchainBackfillView) headerNumber(hash common.Hash) (uint64, bool) {
