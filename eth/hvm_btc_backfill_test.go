@@ -48,6 +48,7 @@ type fakeBackfillChain struct {
 	reads     map[uint64]int           // btcRefs call count per L2 block
 	onBtcRefs func(n uint64)           // optional hook invoked inside btcRefs (e.g. to panic or close quit)
 	onHead    func()                   // optional hook invoked inside headNumber (e.g. to panic)
+	parents map[common.Hash]common.Hash
 }
 
 func newFakeBackfillChain(head uint64) *fakeBackfillChain {
@@ -58,6 +59,7 @@ func newFakeBackfillChain(head uint64) *fakeBackfillChain {
 		refs:    make(map[uint64][]common.Hash),
 		errs:    make(map[uint64]error),
 		reads:   make(map[uint64]int),
+		parents: make(map[common.Hash]common.Hash),
 	}
 }
 
@@ -68,11 +70,12 @@ func l2Hash(n uint64) common.Hash {
 	return h
 }
 
-// setHash makes h the canonical hash at n, as a rewind followed by replacement blocks would. The hash it
-// replaces stays known (headerNumber still resolves it) but is no longer canonical.
+// setHash records the parent as it is at the time the replacement block is "imported".
+// Call it in ascending order of n so each block's parent is the replacement below it.
 func (c *fakeBackfillChain) setHash(n uint64, h common.Hash) {
 	c.hashes[n] = h
 	c.numbers[h] = n
+	c.parents[h] = c.canonicalHash(n - 1)
 }
 
 func (c *fakeBackfillChain) headNumber() uint64 {
@@ -97,17 +100,13 @@ func (c *fakeBackfillChain) canonicalHash(n uint64) common.Hash {
 }
 
 func (c *fakeBackfillChain) parentHash(h common.Hash) common.Hash {
-	n, ok := c.numbers[h] 
-	if !ok {
-		return common.Hash{}
+	if p, ok := c.parents[h]; ok {
+		return p
 	}
-
-	h, ok := c.hashes[n-1] 
-	if !ok {
-		return common.Hash{}
+	if n, ok := c.headerNumber(h); ok && n > 0 {
+		return l2Hash(n - 1) // default blocks form the original chain
 	}
-
-	return h
+	return common.Hash{}
 }
 
 func (c *fakeBackfillChain) headerNumber(h common.Hash) (uint64, bool) {
