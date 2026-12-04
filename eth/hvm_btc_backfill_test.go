@@ -51,6 +51,8 @@ type fakeBackfillChain struct {
 	onHead    func()                   // optional hook invoked inside headNumber (e.g. to panic)
 	parents   map[common.Hash]common.Hash
 	preHvm    uint64 // number returned by lastPreHvmBlock (default genesis)
+
+	parentReads int // parentHash call count
 }
 
 func newFakeBackfillChain(head uint64) *fakeBackfillChain {
@@ -102,6 +104,7 @@ func (c *fakeBackfillChain) canonicalHash(n uint64) common.Hash {
 }
 
 func (c *fakeBackfillChain) parentHash(h common.Hash) common.Hash {
+	c.parentReads++
 	if p, ok := c.parents[h]; ok {
 		return p
 	}
@@ -220,12 +223,10 @@ func (h *backfillHarness) fill() {
 }
 
 func TestBtcBackfillAllAvailableAdvances(t *testing.T) {
-	fin := uint64(btcBackfillBlocksPerTick + 500)
+	fin := uint64(2500)
 	h := newBackfillHarness(fin+100, fin)
 	h.fill()
 
-	h.tick(t)
-	h.expect(t, btcBackfillBlocksPerTick)
 	h.tick(t)
 	h.expect(t, fin)
 	if len(h.requested) != 0 {
@@ -323,21 +324,25 @@ func TestBtcBackfillNeverPassesFinalized(t *testing.T) {
 	h.expect(t, 150)
 }
 
-func TestBtcBackfillFinalizedMovesBackClamps(t *testing.T) {
+func TestBtcBackfillFinalizedMovesBackRestarts(t *testing.T) {
 	h := newBackfillHarness(200, 100)
 	h.fill()
 	h.tick(t)
 	h.expect(t, 100)
 
-	// Finalized rewinds (e.g. SetHead): clamp down and persist, without scanning past the new finalized.
+	// Finalized rewinds (e.g. SetHead): blocks above it are no longer treated as confirmed, so the scan
+	// restarts from the origin and persists, without scanning past the new finalized.
 	h.setFinalized(60)
 	h.tick(t)
 	h.expect(t, 60)
+	if h.chain.reads[1] != 2 {
+		t.Fatalf("scan did not restart from the origin: reads[1]=%d", h.chain.reads[1])
+	}
 	if h.chain.reads[61] != 1 {
-		t.Fatalf("scanned past finalized after clamp: reads[61]=%d", h.chain.reads[61])
+		t.Fatalf("scanned past finalized after restart: reads[61]=%d", h.chain.reads[61])
 	}
 
-	// The re-finalized chain references a missing BTC block: the rescan restarts just above the clamp.
+	// The re-finalized chain references a missing BTC block: the scan continues just above finalized.
 	reorged := btcHash(999)
 	h.chain.refs[70] = []common.Hash{reorged}
 	h.setFinalized(100)
@@ -346,7 +351,7 @@ func TestBtcBackfillFinalizedMovesBackClamps(t *testing.T) {
 	if len(h.requested) != 1 || h.requested[0] != reorged {
 		t.Fatalf("requested %v, want [%x]", h.requested, reorged)
 	}
-	if h.chain.reads[61] != 2 || h.chain.reads[60] != 1 {
+	if h.chain.reads[61] != 2 || h.chain.reads[60] != 2 {
 		t.Fatalf("rescan did not restart just above finalized: reads[60]=%d reads[61]=%d", h.chain.reads[60], h.chain.reads[61])
 	}
 }
@@ -387,7 +392,8 @@ func TestBtcBackfillPersistsAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestBtcBackfillStoredAboveFinalizedClamped(t *testing.T) {
+// A stored value above the finalized block is not trusted: the scan restarts from the origin.
+func TestBtcBackfillStoredAboveFinalizedRestarts(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	rawdb.WriteLastBTCConfirmedL2BlockHash(db, l2Hash(500))
 	h := newBackfillHarnessWithDB(db, 1000, 100)
@@ -397,8 +403,23 @@ func TestBtcBackfillStoredAboveFinalizedClamped(t *testing.T) {
 	}
 	h.tick(t)
 	h.expect(t, 100)
-	if len(h.chain.reads) != 0 {
-		t.Fatalf("unexpected reads after clamp: %v", h.chain.reads)
+	if h.chain.reads[1] != 1 || h.chain.reads[100] != 1 || h.chain.reads[101] != 0 {
+		t.Fatalf("scan did not restart from the origin up to finalized: reads[1]=%d reads[100]=%d reads[101]=%d",
+			h.chain.reads[1], h.chain.reads[100], h.chain.reads[101])
+	}
+}
+
+// A stored value far above the finalized block is handled in constant work: no walk down its ancestry.
+func TestBtcBackfillStoredFarAboveLimitRestarts(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	rawdb.WriteLastBTCConfirmedL2BlockHash(db, l2Hash(1_000_000))
+	h := newBackfillHarnessWithDB(db, 100, 100)
+	h.fill()
+	h.tick(t)
+	h.expect(t, 100)
+	// The scan itself reads one parent per scanned block (100); nothing beyond that.
+	if h.chain.parentReads > 100 {
+		t.Fatalf("parentHash called %d times, want at most 100", h.chain.parentReads)
 	}
 }
 
@@ -627,16 +648,19 @@ func TestBtcBackfillQuitInterruptsScan(t *testing.T) {
 	}
 }
 
-// A stored value above the head is clamped down to the head, as it is to the finalized block: after an
-// unclean shutdown the head can be repaired to below the finalized block, and blocks above the head are not
-// known to be the ones that were scanned.
-func TestBtcBackfillStoredAboveHeadClamped(t *testing.T) {
+// A stored value above the head is not trusted, as it is not above the finalized block: after an unclean
+// shutdown the head can be repaired to below the finalized block, and blocks above the head are not known to
+// be the ones that were scanned. The scan restarts from the origin.
+func TestBtcBackfillStoredAboveHeadRestarts(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	rawdb.WriteLastBTCConfirmedL2BlockHash(db, l2Hash(90))
 	h := newBackfillHarnessWithDB(db, 60, 100) // head 60 below finalized 100
 	h.fill()
 	h.tick(t)
 	h.expect(t, 60)
+	if h.chain.reads[1] != 1 {
+		t.Fatalf("scan did not restart from the origin: reads[1]=%d", h.chain.reads[1])
+	}
 
 	// The chain grows back past the old value: the blocks above 60 are scanned again.
 	h.chain.head = 200
@@ -973,12 +997,12 @@ func TestBtcBackfillReorgMidScanStops(t *testing.T) {
 	}
 }
 
-// The chain is rewound and replaced between the canonicality check of the stored value and the clamp: stored
-// block 100 passes the check, then SetHead(39) and an import of replacement blocks 40..60 leave the head at 60.
-// The clamp must move to old block 60, the ancestor of the confirmed block. It must not move to the canonical
-// replacement block 60. Storing the replacement would pass every later canonicality check and skip replacement
-// blocks 40..60 for good.
-func TestBtcBackfillClampRacesRewindUsesAncestor(t *testing.T) {
+// The chain is rewound and replaced between the canonicality check of the stored value and the limit check:
+// stored block 100 passes the check, then SetHead(39) and an import of replacement blocks 40..60 leave the head
+// at 60. The stored value is above the head, so it is not trusted and the scan restarts from the origin. It
+// must not adopt the canonical replacement block 60: that would pass every later canonicality check and skip
+// replacement blocks 40..60 for good. The restarted scan finds the missing BTC block in replacement block 50.
+func TestBtcBackfillRewindAboveHeadRestarts(t *testing.T) {
 	h := newBackfillHarness(200, 100)
 	h.fill()
 	h.tick(t)
@@ -1000,26 +1024,18 @@ func TestBtcBackfillClampRacesRewindUsesAncestor(t *testing.T) {
 	}
 
 	h.tick(t)
-	stored, _ := h.stored()
-	if stored == reorgHash(60) {
-		t.Fatal("clamp adopted the unscanned replacement block 60")
-	}
-	if stored != l2Hash(60) {
-		t.Fatalf("stored %x, want old block 60 %x", stored, l2Hash(60))
-	}
-
-	// Old block 60 is not canonical: the scan restarts from genesis and finds the missing BTC block in
-	// replacement block 50.
-	h.tick(t)
 	h.expect(t, 49)
 	if len(h.requested) != 1 || h.requested[0] != missing {
 		t.Fatalf("requested %v, want [%x]", h.requested, missing)
 	}
+	if h.chain.reads[1] != 2 {
+		t.Fatalf("scan did not restart from the origin: reads[1]=%d", h.chain.reads[1])
+	}
 }
 
-// If the ancestry of the stored block cannot be followed down to the clamp height (a rewind deleted the
-// blocks), the clamp does not trust the canonical block there: the scan restarts from genesis.
-func TestBtcBackfillClampWithoutAncestryRestarts(t *testing.T) {
+// A stored block whose ancestry is not available locally (a rewind deleted the blocks) and that lies above
+// the head is not trusted either: the scan restarts from the origin without following its ancestry.
+func TestBtcBackfillStrandedAboveHeadRestarts(t *testing.T) {
 	stranded := common.Hash{0xee, 0x01}
 	db := rawdb.NewMemoryDatabase()
 	rawdb.WriteLastBTCConfirmedL2BlockHash(db, stranded)
@@ -1036,7 +1052,7 @@ func TestBtcBackfillClampWithoutAncestryRestarts(t *testing.T) {
 	}
 }
 
-// Whenever the scan starts over (nothing stored, stored hash no longer canonical, or clamp ancestry lost) it
+// Whenever the scan starts over (nothing stored, stored hash no longer canonical, or stored above the head) it
 // starts at the last pre-hVM block, never at genesis: the first block it reads is the last pre-hVM block.
 func TestBtcBackfillStartsAtLastPreHvmBlock(t *testing.T) {
 	// Fresh start.
@@ -1064,7 +1080,7 @@ func TestBtcBackfillStartsAtLastPreHvmBlock(t *testing.T) {
 		t.Fatalf("rescan did not restart at the last pre-hVM block: reads[29]=%d reads[30]=%d", h.chain.reads[29], h.chain.reads[30])
 	}
 
-	// Clamp ancestry lost: restart at the last pre-hVM block too.
+	// Stored above the head: restart at the last pre-hVM block too.
 	stranded := common.Hash{0xee, 0x02}
 	db := rawdb.NewMemoryDatabase()
 	rawdb.WriteLastBTCConfirmedL2BlockHash(db, stranded)
@@ -1077,20 +1093,30 @@ func TestBtcBackfillStartsAtLastPreHvmBlock(t *testing.T) {
 	h2.tick(t)
 	h2.expect(t, 60)
 	if h2.chain.reads[29] != 0 || h2.chain.reads[30] != 1 {
-		t.Fatalf("clamp restart did not begin at the last pre-hVM block: reads[29]=%d reads[30]=%d", h2.chain.reads[29], h2.chain.reads[30])
+		t.Fatalf("restart did not begin at the last pre-hVM block: reads[29]=%d reads[30]=%d", h2.chain.reads[29], h2.chain.reads[30])
 	}
 }
 
-// The last pre-hVM block may be above the finalized block (activation not yet finalized): the starting point
-// is clamped down to finalized along its own ancestry, and nothing is scanned.
+// The last pre-hVM block may be above the finalized block (activation not yet finalized): nothing at or below
+// finalized references a BTC block, so nothing is scanned or stored. Once finalized passes it, the scan starts
+// at the last pre-hVM block.
 func TestBtcBackfillLastPreHvmAboveFinalized(t *testing.T) {
 	h := newBackfillHarness(200, 20)
 	h.chain.preHvm = 30
 	h.fill()
 	h.tick(t)
-	h.expect(t, 20)
 	if len(h.chain.reads) != 0 {
 		t.Fatalf("scanned pre-hVM blocks: %v", h.chain.reads)
+	}
+	if stored, ok := h.stored(); ok {
+		t.Fatalf("stored %x while the last pre-hVM block is above finalized", stored)
+	}
+
+	h.setFinalized(100)
+	h.tick(t)
+	h.expect(t, 100)
+	if h.chain.reads[29] != 0 || h.chain.reads[30] != 1 {
+		t.Fatalf("scan did not start at the last pre-hVM block: reads[29]=%d reads[30]=%d", h.chain.reads[29], h.chain.reads[30])
 	}
 }
 

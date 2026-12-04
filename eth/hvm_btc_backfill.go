@@ -41,7 +41,7 @@ const (
 	btcBackfillInterval = 10 * time.Second
 
 	// btcBackfillBlocksPerTick caps how many L2 blocks are scanned per round, bounding body reads per tick.
-	btcBackfillBlocksPerTick = 2000
+	btcBackfillBlocksPerTick = 500000
 
 	// btcRequestChunk matches the serve-side per-response cap (maxBtcBlocksServe in eth/protocols/eth), so
 	// asking for more hashes in one message would be wasted.
@@ -241,12 +241,11 @@ func btcHashesReferencedByBlock(block *types.Block) ([]common.Hash, error) {
 // starts over at the last block before hVM Phase 0 activation (see scanOrigin). Nothing below that block
 // references a BTC block, so it does not need scanning.
 //
-// lastBTCConfirmedL2Block never exceeds the finalized L2 block: if the finalized block moves backwards, or a
-// stored value is ahead of the current finalized block, it is clamped down to finalized. It is likewise
-// clamped down to the head: after an unclean shutdown the head can be repaired to below the finalized block.
-// The clamp moves to the confirmed block's own ancestor at that height, not to whatever block is canonical
-// there, since the chain may have been rewound and replaced in between (see clampToAncestor).
-// No scanning happens while no finalized block is known.
+// lastBTCConfirmedL2Block never exceeds the finalized L2 block, or the head if that is lower: blocks above
+// that limit are never treated as confirmed. A stored value above it (the finalized block moved backwards,
+// or after an unclean shutdown the head was repaired to below the finalized block) is therefore not trusted,
+// and the scan starts over at the last pre-hVM block, as it does for a stored value that is no longer
+// canonical. No scanning happens while no finalized block is known.
 //
 // A round never takes the node down: a panic in it (the callbacks reach into the chain database and the TBC
 // store) is recovered and reported as the round's error, with the lock released.
@@ -410,45 +409,32 @@ func (b *btcBackfiller) tick() (err error) {
 	return nil
 }
 
-// advance reads lastBTCConfirmedL2Block, clamps it, scans forward from it and writes it back if it changed,
-// all under dbMu so the update is atomic. It returns the new value, the missing BTC blocks to request and
-// any scan error (progress made before the error is still written). The lock is released by defer so that a
-// panic in the scan cannot leave it held.
+// advance reads lastBTCConfirmedL2Block, restarts the scan if it is above the finalized block or the head,
+// scans forward from it and writes it back if it changed, all under dbMu so the update is atomic. It returns
+// the new value, the missing BTC blocks to request and any scan error (progress made before the error is
+// still written). The lock is released by defer so that a panic in the scan cannot leave it held.
 func (b *btcBackfiller) advance(fin uint64) (uint64, []common.Hash, error) {
 	b.dbMu.Lock()
 	defer b.dbMu.Unlock()
 
 	last, lastHash, stored := b.readLastBTCConfirmedL2Block()
 	if limit := min(fin, b.chain.headNumber()); last > limit {
-		log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block above the finalized block or the head, clamping",
-			"from", last, "to", limit, "finalized", fin)
-		last, lastHash = b.clampToAncestor(last, lastHash, limit)
+		// Blocks above the finalized block (or the head, if lower) are never treated as confirmed, so a value
+		// above the limit is not trusted: the scan starts over at the last pre-hVM block.
+		last, lastHash = b.scanOrigin()
+		if last > limit {
+			// The last pre-hVM block is not below the limit yet: nothing at or below the limit references a
+			// BTC block, so there is nothing to scan or write this round.
+			return limit, nil, nil
+		}
+		log.Warn("hVM BTC backfill: lastBTCConfirmedL2Block above the finalized block or the head, restarting the scan at the last pre-hVM block",
+			"stored", stored, "limit", limit, "finalized", fin, "restartAt", last+1)
 	}
 	last, lastHash, missing, err := b.getNextMissingBtcBlocks(last, lastHash, fin)
 	if lastHash != stored {
 		b.writeLastBTCConfirmedL2Block(lastHash)
 	}
 	return last, missing, err
-}
-
-// clampToAncestor returns the ancestor at height limit of the confirmed block (number, hash), found by
-// following parent hashes from it. It does not use the canonical hash at limit. dbMu does not hold off chain
-// writes, so between the canonicality check in readLastBTCConfirmedL2Block and the clamp the chain can be
-// rewound and different blocks imported. The canonical block at limit may then be a replacement whose
-// ancestors above the rewind point were never scanned. Storing it would pass every later canonicality check
-// and skip those blocks for good. An ancestor of a confirmed block is itself confirmed. If it is no longer
-// canonical, the scan's parent check fails, and the next round's canonicality check restarts the scan. If
-// the ancestry cannot be followed (a rewind deleted the blocks), the scan restarts at the last pre-hVM block.
-func (b *btcBackfiller) clampToAncestor(number uint64, hash common.Hash, limit uint64) (uint64, common.Hash) {
-	for ; number > limit; number-- {
-		if hash = b.chain.parentHash(hash); hash == (common.Hash{}) {
-			origin, originHash := b.scanOrigin()
-			log.Warn("hVM BTC backfill: ancestry of lastBTCConfirmedL2Block not available, restarting the scan at the last pre-hVM block",
-				"missingParentOf", number, "restartAt", origin+1)
-			return origin, originHash
-		}
-	}
-	return number, hash
 }
 
 // getNextMissingBtcBlocks scans forward from the block after from (whose hash is fromHash), advancing over
