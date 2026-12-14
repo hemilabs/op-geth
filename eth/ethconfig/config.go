@@ -209,6 +209,13 @@ type Config struct {
 	// and full nodes share one network value.
 	TBCNetwork string `toml:",omitempty"`
 
+	// TrustedMissingBtcBlocksTestnet3 lists Bitcoin testnet3 block hashes (display/big-endian hex, as printed
+	// by BlockHash().String()) whose full blocks may be missing from the full TBC node during full-sync
+	// import. When every missing full block needed to advance the TBC indexers is on this list, a Hemi block
+	// is still imported as long as it calls no hVM precompiles. Set from --trust-btc-block-testnet3.
+	// Only valid with TBCNetwork == "testnet3"; see ParseTrustedMissingBtcBlocksTestnet3.
+	TrustedMissingBtcBlocksTestnet3 []string `toml:",omitempty"`
+
 	DeucalionAddress string `toml:",omitempty"`
 
 	// OverrideOsaka (TODO: remove after the fork)

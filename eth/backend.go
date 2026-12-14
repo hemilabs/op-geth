@@ -319,6 +319,30 @@ func New(stack *node.Node, config *ethconfig.Config, ctx context.Context) (*Ethe
 			StateSizeTracking:    config.EnableStateSizeTracking,
 		}
 	)
+	// Trusted-missing BTC blocks (--trust-btc-block-testnet3). cmd/geth already validated this list, but
+	// re-validate here so a TOML-only or programmatic config can't bypass the testnet3 / full-hash checks.
+	trustedNetwork := config.TBCNetwork
+	if trustedNetwork == "" {
+		trustedNetwork = ethconfig.DefaultTBCNetwork // same fallback as buildHvmHeaderNodeConfig
+	}
+	trustedMissingBtcBlocks, err := ethconfig.ParseTrustedMissingBtcBlocksTestnet3(
+		config.TrustedMissingBtcBlocksTestnet3, trustedNetwork)
+	if err != nil {
+		return nil, fmt.Errorf("invalid trusted missing BTC blocks: %w", err)
+	}
+	// The trusted-missing skip exists only to unstick Hemi testnet archive sync; refuse it on any other
+	// chain rather than silently weakening hVM data availability there. (core also gates every use on
+	// IsHemiTestnet, so this is fail-fast, not the only guard.)
+	if len(trustedMissingBtcBlocks) > 0 && (chainConfig == nil || !chainConfig.IsHemiTestnet()) {
+		var chainID any = "unknown"
+		if chainConfig != nil {
+			chainID = chainConfig.ChainID
+		}
+		return nil, fmt.Errorf("--trust-btc-block-testnet3 is only supported on Hemi testnet (chain ID %d), "+
+			"but this node's chain ID is %v", params.HemiTestnetChainID, chainID)
+	}
+	options.TrustedMissingBtcBlocks = trustedMissingBtcBlocks
+
 	if config.VMTrace != "" {
 		traceConfig := json.RawMessage("{}")
 		if config.VMTraceJsonConfig != "" {

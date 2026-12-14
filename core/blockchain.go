@@ -326,6 +326,12 @@ type BlockChainConfig struct {
 
 	// StateSizeTracking indicates whether the state size tracking is enabled.
 	StateSizeTracking bool
+
+	// TrustedMissingBtcBlocks is the set of Bitcoin testnet3 block hashes (--trust-btc-block-testnet3)
+	// whose full blocks may be missing from the full TBC node during full-sync import. If every missing
+	// full block blocking the TBC indexer advance is in this set, processBlock still executes the Hemi
+	// block and accepts it as long as no hVM precompile was called. Nil/empty disables the feature.
+	TrustedMissingBtcBlocks map[chainhash.Hash]struct{}
 }
 
 // DefaultConfig returns the default config.
@@ -4234,6 +4240,37 @@ func hvmIndexErrToConsensus(err error) error {
 	return err
 }
 
+// errFullTBCMissingOnlyTrustedBlocks is returned by updateFullTBCToLightweight when the full TBC node is
+// missing full BTC blocks, but every one of them is listed in --trust-btc-block-testnet3. It wraps
+// consensus.ErrFullTBCMissingFullBTCBlock so every existing errors.Is / isHvmFullNodeBehind site (set-head
+// paths, engine API) keeps treating it as the ordinary deferrable "full node behind" condition. Only
+// processBlock checks for this specific sentinel, to execute the block anyway and accept it if it called no
+// hVM precompiles.
+var errFullTBCMissingOnlyTrustedBlocks = fmt.Errorf("%w: all missing full btc blocks are trusted",
+	consensus.ErrFullTBCMissingFullBTCBlock)
+
+// trustedMissingBtcBlocksEnabled reports whether the --trust-btc-block-testnet3 skip may be used at all: a
+// trusted list is configured, the node is archive syncing, and the chain is Hemi testnet. Every use of the
+// trusted list goes through this, so the feature can never act on another chain even if the startup check in
+// eth/backend.go is bypassed (e.g. a BlockChain built directly with TrustedMissingBtcBlocks set).
+func (bc *BlockChain) trustedMissingBtcBlocksEnabled() bool {
+	return len(bc.cfg.TrustedMissingBtcBlocks) > 0 && bc.cfg.ArchiveMode && bc.chainConfig.IsHemiTestnet()
+}
+
+// allMissingBtcBlocksTrusted reports whether every header in missing names a block in trusted. It returns
+// false for an empty missing list or an empty trusted set, so nothing is trusted by default.
+func allMissingBtcBlocksTrusted(missing []wire.BlockHeader, trusted map[chainhash.Hash]struct{}) bool {
+	if len(missing) == 0 || len(trusted) == 0 {
+		return false
+	}
+	for i := range missing {
+		if _, ok := trusted[missing[i].BlockHash()]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // shouldWalkBackTipLag reports whether updateFullTBCToLightweight should walk the full-node cursor back `lag`
 // BTC blocks from `cursorHeight`, or stay at the configured genesis offset. It returns true only when there
 // are at least `lag` blocks above the genesis offset, i.e. cursorHeight > genesisOffset + lag. Phrased as an
@@ -4384,6 +4421,18 @@ func (bc *BlockChain) updateFullTBCToLightweight() error {
 			bc.setMissingProgressionBlocks(msgHeaders)
 
 			hvmFullTBCBehindGauge.Update(1)
+
+			// --trust-btc-block-testnet3: if every missing full block is operator-trusted, tell processBlock
+			// it may execute the Hemi block anyway (accepting it only if no hVM precompile is called). The
+			// refetch above still runs, so the indexers catch up normally once the block shows up. Missing
+			// HEADERS (handled above) are never trusted.
+			if bc.trustedMissingBtcBlocksEnabled() &&
+				allMissingBtcBlocksTrusted(*missingFullBlockHeaders, bc.cfg.TrustedMissingBtcBlocks) {
+				log.Warn("All missing full BTC blocks are trusted via --trust-btc-block-testnet3; full TBC "+
+					"indexers stay behind and the Hemi block may proceed only if it calls no hVM precompiles",
+					"count", len(*missingFullBlockHeaders))
+				return errFullTBCMissingOnlyTrustedBlocks
+			}
 			return consensus.ErrFullTBCMissingFullBTCBlock
 		} else {
 			// Should never get available=false but neither a missing full block or block header, so if this happens
@@ -4640,6 +4689,32 @@ func (bc *BlockChain) updateHvmHeaderConsensus(newHead *types.Header, updateFull
 	}
 
 	return nil
+}
+
+// revertLightweightHvmAfterFullNodeFailure rolls the lightweight TBC view back to tbcHeader (the pre-insert
+// EVM tip) after processBlock advanced it for `block` but then could not use the result: either the full
+// TBC node could not be advanced, or (--trust-btc-block-testnet3) the block called an hVM precompile while
+// the full node was held behind a trusted missing BTC block. Only the lightweight node is reverted; the full
+// node was never advanced. The caller then defers or fails the block.
+func (bc *BlockChain) revertLightweightHvmAfterFullNodeFailure(tbcHeader *types.Header, block *types.Block) {
+	revertErr := bc.updateHvmHeaderConsensus(tbcHeader, false)
+	if revertErr == nil {
+		return
+	}
+	if isHvmReapplyRecoverableError(revertErr) {
+		// Re-apply (revert) onto the already-committed pre-insert tbcHeader after a full-node
+		// update failure: a torn store (ErrCorrupt) or a grandfathered-rule reject on this
+		// committed target is recoverable — rebuild from genesis rather than halting the fleet.
+		// Same revert-to-tbcHeader shape as revertHvmStateAfterInvalidBlock and the !setHead
+		// revert. The block is deferred / re-judged by the caller, so leaving the rebuilt view at
+		// CurrentBlock() is consistent.
+		bc.recoverReapplyHvmState(fmt.Sprintf("updateFullTBCToLightweight-failure revert to "+
+			"%s @ %d in ProcessBlock", tbcHeader.Hash().String(), tbcHeader.Number.Uint64()), revertErr)
+		return
+	}
+	// Critical error if we cannot restore lightweight TBC state correctly
+	log.Crit(fmt.Sprintf("unable to restore lightweight TBC node to previous state when "+
+		"inserting block %s @ %d", block.Hash().String(), block.NumberU64()), "err", revertErr)
 }
 
 // revertHvmStateAfterInvalidBlock rolls the lightweight (and full) TBC nodes back to the EVM block they
@@ -6304,6 +6379,9 @@ func (bc *BlockChain) ProcessBlock(parentRoot common.Hash, block *types.Block, s
 	var tbcHeader *types.Header // Original EVM tip that lightweight TBC knowledge represents to revert to when necessary
 	isHvmActivated := false
 	isFirstHvmBlock := false
+	// trustedMissingBtcSkip is set when the full TBC node could not advance only because of full BTC blocks
+	// trusted via --trust-btc-block-testnet3; the block is then executed with hVM precompile detection on.
+	trustedMissingBtcSkip := false
 	log.Info(fmt.Sprintf("Processing block %s @ %d", block.Hash().String(), block.NumberU64()))
 	// If we are awaiting an hVM snap sync, that will be handled separately in response to a hVM light state P2P msg later
 	if bc.hvmEnabled && !bc.isAwaitingHvmSnapSync() {
@@ -6464,25 +6542,18 @@ func (bc *BlockChain) ProcessBlock(parentRoot common.Hash, block *types.Block, s
 
 			// If lightweight update was successful, do full node update
 			err = bc.updateFullTBCToLightweight()
-			if err != nil {
+			if errors.Is(err, errFullTBCMissingOnlyTrustedBlocks) && bc.trustedMissingBtcBlocksEnabled() {
+				// --trust-btc-block-testnet3: every missing full BTC block is operator-trusted. Keep the
+				// lightweight view advanced (it is consensus-complete from headers alone) and execute the
+				// block; the post-Process check below accepts it only if no hVM precompile was called,
+				// since those would read full-node indexers still held behind the missing block.
+				trustedMissingBtcSkip = true
+				log.Warn(fmt.Sprintf("Executing block %s @ %d with full TBC indexers held behind trusted "+
+					"missing BTC block(s); it will be deferred if it calls any hVM precompile",
+					block.Hash().String(), block.NumberU64()))
+			} else if err != nil {
 				// On error update lightweight TBC node to its previous state
-				revertErr := bc.updateHvmHeaderConsensus(tbcHeader, false)
-				if revertErr != nil {
-					if isHvmReapplyRecoverableError(revertErr) {
-						// Re-apply (revert) onto the already-committed pre-insert tbcHeader after a full-node
-						// update failure: a torn store (ErrCorrupt) or a grandfathered-rule reject on this
-						// committed target is recoverable — rebuild from genesis rather than halting the fleet.
-						// Same revert-to-tbcHeader shape as revertHvmStateAfterInvalidBlock and the !setHead
-						// revert. The block is deferred / re-judged via the original-err handling below, so
-						// leaving the rebuilt view at CurrentBlock() is consistent.
-						bc.recoverReapplyHvmState(fmt.Sprintf("updateFullTBCToLightweight-failure revert to "+
-							"%s @ %d in ProcessBlock", tbcHeader.Hash().String(), tbcHeader.Number.Uint64()), revertErr)
-					} else {
-						// Critical error if we cannot restore lightweight TBC state correctly
-						log.Crit(fmt.Sprintf("unable to restore lightweight TBC node to previous state when "+
-							"inserting block %s @ %d", block.Hash().String(), block.NumberU64()), "err", revertErr)
-					}
-				}
+				bc.revertLightweightHvmAfterFullNodeFailure(tbcHeader, block)
 
 				if isHvmFullNodeBehind(err) {
 					// This might recover, add this block as future block for later processing.
@@ -6504,7 +6575,32 @@ func (bc *BlockChain) ProcessBlock(parentRoot common.Hash, block *types.Block, s
 		}
 	}
 
-	res, err := bc.processor.Process(block, statedb, bc.cfg.VmConfig)
+	// Per-block copy of the VM config: only a trusted-missing-BTC skip arms the hVM precompile sentinel,
+	// and it must never be set on bc.cfg.VmConfig itself (shared with the prefetcher and other callers).
+	vmCfg := bc.cfg.VmConfig
+	var hvmPrecompileCalled bool
+	if trustedMissingBtcSkip {
+		vmCfg.HvmPrecompileCalled = &hvmPrecompileCalled
+	}
+	res, err := bc.processor.Process(block, statedb, vmCfg)
+	if trustedMissingBtcSkip {
+		if hvmPrecompileCalled {
+			// The block read hVM state the full TBC node can't serve yet (its indexers are held behind a
+			// trusted-missing BTC block), so the execution result — including any Process error — is not
+			// trustworthy. Discard it (statedb is never committed), roll the lightweight view back, and defer
+			// exactly as an untrusted missing full block would. Not reported as a bad block.
+			log.Warn(fmt.Sprintf("Block %s @ %d called an hVM precompile while full TBC indexers are held "+
+				"behind trusted missing BTC block(s); deferring until the BTC block is available",
+				block.Hash().String(), block.NumberU64()))
+			bc.revertLightweightHvmAfterFullNodeFailure(tbcHeader, block)
+			bc.futureBlocks.Add(block.Hash(), block)
+			return nil, consensus.ErrFullTBCMissingFullBTCBlock
+		}
+		if err == nil {
+			log.Info(fmt.Sprintf("Block %s @ %d called no hVM precompiles; accepting it despite trusted "+
+				"missing BTC block(s) (--trust-btc-block-testnet3)", block.Hash().String(), block.NumberU64()))
+		}
+	}
 	if err != nil {
 		bc.reportBlock(block, res, err)
 		if isHvmActivated {

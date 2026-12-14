@@ -160,6 +160,10 @@ type EVM struct {
 // historical no-op behavior. The offending transaction is included as a no-op,
 // identically on builders and validators.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas uint64) ([]byte, uint64, error) {
+	if evm.Config.HvmPrecompileCalled != nil && isHVMPrecompile(p) {
+		// Record before dispatch so even an out-of-gas / failing call counts: the block touched hVM state.
+		*evm.Config.HvmPrecompileCalled = true
+	}
 	if evm.chainRules.IsHvmPrecompiles && !evm.chainRules.IsHvm0 && isHVMPrecompile(p) {
 		// Returns early on purpose: the legacy window must NOT normalize errors to success below. A legacy
 		// failure (ErrHVMLegacyPrecompileFailed) burns all forwarded gas, as it did when that history was made.

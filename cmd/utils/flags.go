@@ -1150,6 +1150,14 @@ var (
 		Category: flags.RollupCategory,
 		Value:    ethconfig.Defaults.HvmHeaderDataDir,
 	}
+	TrustBtcBlockTestnet3 = &cli.StringFlag{
+		Name: "trust-btc-block-testnet3",
+		Usage: "Comma-separated list of Bitcoin testnet3 block hashes whose FULL blocks may be absent from the " +
+			"full TBC node during archive (full) sync. If every missing full BTC block needed to advance the TBC " +
+			"indexers is on this list, the Hemi block is still imported provided it calls no hVM precompiles. " +
+			"Hemi testnet (chain ID 743111) archive nodes only",
+		Category: flags.RollupCategory,
+	}
 	OverrideHvm0 = &cli.Uint64Flag{
 		Name:     "override.hvm0",
 		Usage:    "Manually specify the hVM phase 0 activation timestamp, overriding the bundled setting",

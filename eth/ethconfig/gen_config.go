@@ -63,6 +63,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		HvmGenesisHeight                          uint64        `toml:",omitempty"`
 		HvmHeaderDataDir                          string        `toml:",omitempty"`
 		TBCNetwork                                string        `toml:",omitempty"`
+		TrustedMissingBtcBlocksTestnet3           []string      `toml:",omitempty"`
 		DeucalionAddress                          string        `toml:",omitempty"`
 		OverrideOsaka                             *uint64       `toml:",omitempty"`
 		OverrideBPO1                              *uint64       `toml:",omitempty"`
@@ -144,6 +145,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.HvmGenesisHeight = c.HvmGenesisHeight
 	enc.HvmHeaderDataDir = c.HvmHeaderDataDir
 	enc.TBCNetwork = c.TBCNetwork
+	enc.TrustedMissingBtcBlocksTestnet3 = c.TrustedMissingBtcBlocksTestnet3
 	enc.DeucalionAddress = c.DeucalionAddress
 	enc.OverrideOsaka = c.OverrideOsaka
 	enc.OverrideBPO1 = c.OverrideBPO1
@@ -229,6 +231,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		HvmGenesisHeight                          *uint64        `toml:",omitempty"`
 		HvmHeaderDataDir                          *string        `toml:",omitempty"`
 		TBCNetwork                                *string        `toml:",omitempty"`
+		TrustedMissingBtcBlocksTestnet3           []string       `toml:",omitempty"`
 		DeucalionAddress                          *string        `toml:",omitempty"`
 		OverrideOsaka                             *uint64        `toml:",omitempty"`
 		OverrideBPO1                              *uint64        `toml:",omitempty"`
@@ -404,6 +407,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.TBCNetwork != nil {
 		c.TBCNetwork = *dec.TBCNetwork
+	}
+	if dec.TrustedMissingBtcBlocksTestnet3 != nil {
+		c.TrustedMissingBtcBlocksTestnet3 = dec.TrustedMissingBtcBlocksTestnet3
 	}
 	if dec.DeucalionAddress != nil {
 		c.DeucalionAddress = *dec.DeucalionAddress

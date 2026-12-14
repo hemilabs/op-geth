@@ -43,6 +43,13 @@ type Config struct {
 	PrecompileOverrides PrecompileOverrides                   // Precompiles can be swapped / changed / wrapped as needed
 	NoMaxCodeSize       bool                                  // Ignore Max code size and max init code size limits
 	CallerOverride      func(v common.Address) common.Address // Swap the caller as needed, for VM prank functionality.
+
+	// HvmPrecompileCalled, when non-nil, is set to true whenever an hVM (Bitcoin) precompile is dispatched,
+	// whether or not the call succeeds. Block import sets it on a per-block COPY of the chain's vm.Config to
+	// learn whether a block executed against a full TBC node held behind a trusted-missing BTC block
+	// (--trust-btc-block-testnet3) actually read hVM state. The EVMs for one block run sequentially, so a
+	// plain bool is safe. Never set it on a shared config (e.g. the prefetcher's).
+	HvmPrecompileCalled *bool
 }
 
 // ScopeContext contains the things that are per-call, such as stack and memory,
