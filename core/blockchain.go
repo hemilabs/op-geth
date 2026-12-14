@@ -4257,6 +4257,18 @@ func (bc *BlockChain) trustedMissingBtcBlocksEnabled() bool {
 	return len(bc.cfg.TrustedMissingBtcBlocks) > 0 && bc.cfg.ArchiveMode && bc.chainConfig.IsHemiTestnet()
 }
 
+// IsTrustedMissingBtcBlock reports whether hash is listed in --trust-btc-block-testnet3 and the trusted skip is
+// enabled (Hemi testnet, archive mode, non-empty list). The engine API uses it so a trusted BTC block whose full
+// block is missing does not block forkchoiceUpdated payload building; ProcessBlock still defers any resulting
+// Hemi block that calls an hVM precompile while the full TBC indexers are held behind it.
+func (bc *BlockChain) IsTrustedMissingBtcBlock(hash chainhash.Hash) bool {
+	if !bc.trustedMissingBtcBlocksEnabled() {
+		return false
+	}
+	_, ok := bc.cfg.TrustedMissingBtcBlocks[hash]
+	return ok
+}
+
 // allMissingBtcBlocksTrusted reports whether every header in missing names a block in trusted. It returns
 // false for an empty missing list or an empty trusted set, so nothing is trusted by default.
 func allMissingBtcBlocksTrusted(missing []wire.BlockHeader, trusted map[chainhash.Hash]struct{}) bool {

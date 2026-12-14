@@ -74,3 +74,22 @@ func TestErrFullTBCMissingOnlyTrustedBlocksWraps(t *testing.T) {
 	require.False(t, errors.Is(consensus.ErrFullTBCMissingFullBTCBlock, errFullTBCMissingOnlyTrustedBlocks),
 		"a plain missing-full-block error must never be mistaken for the trusted skip")
 }
+
+// IsTrustedMissingBtcBlock (used by the engine API forkchoiceUpdated gate) must apply the same gating as the
+// ProcessBlock skip and only report listed hashes.
+func TestIsTrustedMissingBtcBlock(t *testing.T) {
+	listed, unlisted := trustedTestHeader(1), trustedTestHeader(2)
+	trusted := map[chainhash.Hash]struct{}{listed.BlockHash(): {}}
+	hemiTestnet := &params.ChainConfig{ChainID: new(big.Int).SetUint64(params.HemiTestnetChainID)}
+	otherChain := &params.ChainConfig{ChainID: big.NewInt(43111)}
+
+	newBC := func(cc *params.ChainConfig, archive bool, set map[chainhash.Hash]struct{}) *BlockChain {
+		return &BlockChain{chainConfig: cc, cfg: &BlockChainConfig{ArchiveMode: archive, TrustedMissingBtcBlocks: set}}
+	}
+
+	require.True(t, newBC(hemiTestnet, true, trusted).IsTrustedMissingBtcBlock(listed.BlockHash()))
+	require.False(t, newBC(hemiTestnet, true, trusted).IsTrustedMissingBtcBlock(unlisted.BlockHash()), "unlisted hash")
+	require.False(t, newBC(hemiTestnet, false, trusted).IsTrustedMissingBtcBlock(listed.BlockHash()), "not archive mode")
+	require.False(t, newBC(otherChain, true, trusted).IsTrustedMissingBtcBlock(listed.BlockHash()), "non-Hemi-testnet chain")
+	require.False(t, newBC(hemiTestnet, true, nil).IsTrustedMissingBtcBlock(listed.BlockHash()), "no trusted list")
+}
