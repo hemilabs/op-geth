@@ -40,6 +40,9 @@ func btcHashesNeedRetry(hashes []common.Hash, request func(common.Hash) bool, is
 				"not blocking payload build on it", "hash", hash)
 			continue
 		}
+
+		log.Warn("found missing bitcoin block hash that is not trusted, will retry", "hash", hash)
+
 		retryNeeded = true
 	}
 	return retryNeeded
