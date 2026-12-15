@@ -4262,6 +4262,13 @@ func (bc *BlockChain) trustedMissingBtcBlocksEnabled() bool {
 // block is missing does not block forkchoiceUpdated payload building; ProcessBlock still defers any resulting
 // Hemi block that calls an hVM precompile while the full TBC indexers are held behind it.
 func (bc *BlockChain) IsTrustedMissingBtcBlock(hash chainhash.Hash) bool {
+	log.Info(
+		"checking for trusted missing btc block", 
+		"trusted blocks", bc.cfg.TrustedMissingBtcBlocks,
+		"archive mode", bc.cfg.ArchiveMode,
+		"IsHemiTestnet", bc.chainConfig.IsHemiTestnet(),
+	)
+
 	if !bc.trustedMissingBtcBlocksEnabled() {
 		return false
 	}
