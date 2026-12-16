@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -509,6 +510,7 @@ func (api *ConsensusAPI) forkchoiceUpdated(update engine.ForkchoiceStateV1, payl
 
 			retryNeeded := btcHashesNeedRetry(hashesToRequest, api.eth.RequestBitcoinBlocksFromPeers,
 				func(hash common.Hash) bool {
+					slices.Reverse(hash[:])
 					return api.eth.BlockChain().IsTrustedMissingBtcBlock(chainhash.Hash(hash))
 				})
 
