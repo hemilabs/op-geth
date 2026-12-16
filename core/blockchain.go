@@ -4279,7 +4279,7 @@ func (bc *BlockChain) IsTrustedMissingBtcBlock(hash chainhash.Hash) bool {
 
 // allMissingBtcBlocksTrusted reports whether every header in missing names a block in trusted. It returns
 // false for an empty missing list or an empty trusted set, so nothing is trusted by default.
-func allMissingBtcBlocksTrusted(missing []wire.BlockHeader, trusted map[chainhash.Hash]struct{}) bool {
+func allMissingBtcBlocksTrusted(missing []wire.BlockHeader, trusted map[string]struct{}) bool {
 	if len(missing) == 0 || len(trusted) == 0 {
 		return false
 	}
