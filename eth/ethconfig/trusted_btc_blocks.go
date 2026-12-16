@@ -41,7 +41,7 @@ func SplitTrustedMissingBtcBlocks(list string) []string {
 // ParseTrustedMissingBtcBlocksTestnet3 validates the trusted-missing BTC block hashes and returns them as a
 // set. Hashes are in Bitcoin display (big-endian) hex, the same form TBC logs via BlockHash().String().
 // A non-empty list is rejected unless network is testnet3. An empty list returns a nil set and no error.
-func ParseTrustedMissingBtcBlocksTestnet3(hashes []string, network string) (map[chainhash.Hash]struct{}, error) {
+func ParseTrustedMissingBtcBlocksTestnet3(hashes []string, network string) (map[string]struct{}, error) {
 	if len(hashes) == 0 {
 		return nil, nil
 	}
@@ -49,7 +49,7 @@ func ParseTrustedMissingBtcBlocksTestnet3(hashes []string, network string) (map[
 		return nil, fmt.Errorf("trusted missing BTC blocks are only supported on Bitcoin %s, but the TBC "+
 			"network is %q", TrustedMissingBtcBlocksNetwork, network)
 	}
-	set := make(map[chainhash.Hash]struct{}, len(hashes))
+	set := make(map[string]struct{}, len(hashes))
 	for _, s := range hashes {
 		s = strings.TrimSpace(s)
 		// chainhash.NewHashFromStr accepts short strings (zero-padding them); require a full hash so a
@@ -62,7 +62,7 @@ func ParseTrustedMissingBtcBlocksTestnet3(hashes []string, network string) (map[
 		if err != nil {
 			return nil, fmt.Errorf("invalid BTC block hash %q: %w", s, err)
 		}
-		set[*h] = struct{}{}
+		set[h.String()] = struct{}{}
 	}
 	return set, nil
 }

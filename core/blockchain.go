@@ -331,7 +331,7 @@ type BlockChainConfig struct {
 	// whose full blocks may be missing from the full TBC node during full-sync import. If every missing
 	// full block blocking the TBC indexer advance is in this set, processBlock still executes the Hemi
 	// block and accepts it as long as no hVM precompile was called. Nil/empty disables the feature.
-	TrustedMissingBtcBlocks map[chainhash.Hash]struct{}
+	TrustedMissingBtcBlocks map[string]struct{}
 }
 
 // DefaultConfig returns the default config.
@@ -4272,7 +4272,8 @@ func (bc *BlockChain) IsTrustedMissingBtcBlock(hash chainhash.Hash) bool {
 	if !bc.trustedMissingBtcBlocksEnabled() {
 		return false
 	}
-	_, ok := bc.cfg.TrustedMissingBtcBlocks[hash]
+
+	_, ok := bc.cfg.TrustedMissingBtcBlocks[hash.String()]
 	return ok
 }
 
