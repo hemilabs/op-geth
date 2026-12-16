@@ -521,7 +521,7 @@ type BlockChain struct {
 	// (guarded by hvmSnapMu), so duplicate responses for the same tip do not spawn redundant waiters and the
 	// total is capped (maxHvmSnapWaiters) — a peer cannot spawn unbounded waiter goroutines. hvmSnapWg joins
 	// the waiters on shutdown (so an in-flight completion finishes rather than being torn mid-write).
-	hvmSnapWaiters map[chainhash.Hash]struct{}
+	hvmSnapWaiters map[string]struct{}
 	hvmSnapWg      sync.WaitGroup
 	// hvmSnapBodyAbsentPollsLimit, when > 0, overrides maxHvmSnapBodyAbsentPolls for the body-absent give-up horizon.
 	// Test-only (lets a test lower the ~100-poll/~100s horizon so the give-up/slot-release path is reachable); 0 in
@@ -1944,7 +1944,8 @@ func (bc *BlockChain) SnapSyncHvm(btcTipHeader *chainhash.Hash, hvmTipHeader *ty
 // returns true (and registers the slot in hvmSnapWaiters + hvmSnapWg) only if the round is still awaiting and
 // neither claimed nor finished, no waiter is already on this tip (dedupe), and the cap is not reached. On a
 // true return the caller MUST eventually call releaseHvmSnapWaiterSlot(btcTip) exactly once.
-func (bc *BlockChain) claimHvmSnapWaiterSlot(btcTip chainhash.Hash) bool {
+func (bc *BlockChain) claimHvmSnapWaiterSlot(btcTipI chainhash.Hash) bool {
+	btcTip := btcTipI.String()
 	bc.hvmSnapMu.Lock()
 	defer bc.hvmSnapMu.Unlock()
 	// Never register a new waiter once shutdown has begun. stopWithoutSaving publishes bc.stopping under
@@ -1958,13 +1959,13 @@ func (bc *BlockChain) claimHvmSnapWaiterSlot(btcTip chainhash.Hash) bool {
 		return false
 	}
 	if bc.hvmSnapWaiters == nil {
-		bc.hvmSnapWaiters = make(map[chainhash.Hash]struct{})
+		bc.hvmSnapWaiters = make(map[string]struct{})
 	}
 	if _, active := bc.hvmSnapWaiters[btcTip]; active {
 		return false
 	}
 	if len(bc.hvmSnapWaiters) >= maxHvmSnapWaiters {
-		log.Warn("hVM snap sync waiter cap reached; ignoring additional candidate tip", "tip", btcTip.String(), "cap", maxHvmSnapWaiters)
+		log.Warn("hVM snap sync waiter cap reached; ignoring additional candidate tip", "tip", btcTip, "cap", maxHvmSnapWaiters)
 		return false
 	}
 	bc.hvmSnapWaiters[btcTip] = struct{}{}
@@ -1975,7 +1976,7 @@ func (bc *BlockChain) claimHvmSnapWaiterSlot(btcTip chainhash.Hash) bool {
 // releaseHvmSnapWaiterSlot frees the slot claimed by claimHvmSnapWaiterSlot. Call exactly once per true claim.
 func (bc *BlockChain) releaseHvmSnapWaiterSlot(btcTip chainhash.Hash) {
 	bc.hvmSnapMu.Lock()
-	delete(bc.hvmSnapWaiters, btcTip)
+	delete(bc.hvmSnapWaiters, btcTip.String())
 	bc.hvmSnapMu.Unlock()
 	bc.hvmSnapWg.Done()
 }
@@ -4270,10 +4271,14 @@ func (bc *BlockChain) IsTrustedMissingBtcBlock(hash chainhash.Hash) bool {
 	)
 
 	if !bc.trustedMissingBtcBlocksEnabled() {
+		log.Info("trusted missing btc blocks is not enabled")
 		return false
 	}
 
+	log.Info("checking for bitcoin block hash in map", "map", bc.cfg.TrustedMissingBtcBlocks, "hash", hash.String())
 	_, ok := bc.cfg.TrustedMissingBtcBlocks[hash.String()]
+	log.Info("result from checking %t", ok)
+
 	return ok
 }
 

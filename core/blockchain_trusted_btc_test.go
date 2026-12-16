@@ -21,7 +21,6 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/params"
@@ -34,9 +33,9 @@ func trustedTestHeader(nonce uint32) wire.BlockHeader {
 
 func TestAllMissingBtcBlocksTrusted(t *testing.T) {
 	h1, h2, h3 := trustedTestHeader(1), trustedTestHeader(2), trustedTestHeader(3)
-	trusted := map[chainhash.Hash]struct{}{
-		h1.BlockHash(): {},
-		h2.BlockHash(): {},
+	trusted := map[string]struct{}{
+		h1.BlockHash().String(): {},
+		h2.BlockHash().String(): {},
 	}
 
 	require.True(t, allMissingBtcBlocksTrusted([]wire.BlockHeader{h1}, trusted))
@@ -51,11 +50,11 @@ func TestAllMissingBtcBlocksTrusted(t *testing.T) {
 // The trusted-missing skip must only ever act on Hemi testnet, in archive mode, with a non-empty list.
 func TestTrustedMissingBtcBlocksEnabled(t *testing.T) {
 	h := trustedTestHeader(1)
-	trusted := map[chainhash.Hash]struct{}{h.BlockHash(): {}}
+	trusted := map[string]struct{}{h.BlockHash().String(): {}}
 	hemiTestnet := &params.ChainConfig{ChainID: new(big.Int).SetUint64(params.HemiTestnetChainID)}
 	otherChain := &params.ChainConfig{ChainID: big.NewInt(43111)}
 
-	newBC := func(cc *params.ChainConfig, archive bool, set map[chainhash.Hash]struct{}) *BlockChain {
+	newBC := func(cc *params.ChainConfig, archive bool, set map[string]struct{}) *BlockChain {
 		return &BlockChain{chainConfig: cc, cfg: &BlockChainConfig{ArchiveMode: archive, TrustedMissingBtcBlocks: set}}
 	}
 
@@ -79,11 +78,11 @@ func TestErrFullTBCMissingOnlyTrustedBlocksWraps(t *testing.T) {
 // ProcessBlock skip and only report listed hashes.
 func TestIsTrustedMissingBtcBlock(t *testing.T) {
 	listed, unlisted := trustedTestHeader(1), trustedTestHeader(2)
-	trusted := map[chainhash.Hash]struct{}{listed.BlockHash(): {}}
+	trusted := map[string]struct{}{listed.BlockHash().String(): {}}
 	hemiTestnet := &params.ChainConfig{ChainID: new(big.Int).SetUint64(params.HemiTestnetChainID)}
 	otherChain := &params.ChainConfig{ChainID: big.NewInt(43111)}
 
-	newBC := func(cc *params.ChainConfig, archive bool, set map[chainhash.Hash]struct{}) *BlockChain {
+	newBC := func(cc *params.ChainConfig, archive bool, set map[string]struct{}) *BlockChain {
 		return &BlockChain{chainConfig: cc, cfg: &BlockChainConfig{ArchiveMode: archive, TrustedMissingBtcBlocks: set}}
 	}
 
