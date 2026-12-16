@@ -4284,7 +4284,7 @@ func allMissingBtcBlocksTrusted(missing []wire.BlockHeader, trusted map[string]s
 		return false
 	}
 	for i := range missing {
-		if _, ok := trusted[missing[i].BlockHash()]; !ok {
+		if _, ok := trusted[missing[i].BlockHash().String()]; !ok {
 			return false
 		}
 	}
