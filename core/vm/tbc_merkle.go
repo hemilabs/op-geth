@@ -23,7 +23,6 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -66,12 +65,12 @@ func CheckBTCBlockMerkleRoot(block *wire.MsgBlock) error {
 	// Reject duplicate transactions. A body that repeats a tx hashes to the SAME merkle root as the
 	// genuine block (CVE-2012-2459), so it would pass the binding below; it is consensus-invalid in
 	// Bitcoin and must be rejected here.
-	seen := make(map[chainhash.Hash]struct{}, len(txs))
+	seen := make(map[string]struct{}, len(txs))
 	for _, tx := range txs {
-		if _, dup := seen[*tx.Hash()]; dup {
+		if _, dup := seen[tx.Hash().String()]; dup {
 			return fmt.Errorf("%w: %s", ErrBTCBlockDuplicateTx, tx.Hash())
 		}
-		seen[*tx.Hash()] = struct{}{}
+		seen[tx.Hash().String()] = struct{}{}
 	}
 	// witness=false: the header's MerkleRoot commits to the txid-based tree (the witness merkle root is
 	// committed separately in the coinbase, not in the header).

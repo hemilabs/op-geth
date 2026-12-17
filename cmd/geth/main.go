@@ -184,6 +184,7 @@ var (
 		utils.OverrideHvmHeaderDataDir,
 		utils.OverrideHvmGenesisHeight,
 		utils.OverrideHvm0,
+		utils.TrustBtcBlockTestnet3,
 		utils.TBCSeeds,
 		configFileFlag,
 		utils.LogDebugFlag,

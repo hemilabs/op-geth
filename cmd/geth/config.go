@@ -193,9 +193,34 @@ func makeConfigNode(ctx *cli.Context) (*node.Node, gethConfig) {
 	// makeFullNode's later resolveTBCNetwork call is idempotent given this value.
 	cfg.Eth.TBCNetwork = resolveTBCNetwork(
 		ctx.String(utils.TBCNetwork.Name), ctx.IsSet(utils.TBCNetwork.Name), cfg.Eth.TBCNetwork)
+	applyTrustedMissingBtcBlocks(ctx, &cfg.Eth)
 	applyMetricConfig(ctx, &cfg)
 
 	return stack, cfg
+}
+
+// applyTrustedMissingBtcBlocks folds --trust-btc-block-testnet3 into cfg (the flag replaces any TOML list)
+// and validates the result against the already-resolved TBC network, failing fast on a bad hash or a
+// non-testnet3 network. It only warns when the node is not archive/full-syncing, because the trusted skip
+// only acts on the full-sync block-import path.
+func applyTrustedMissingBtcBlocks(ctx *cli.Context, cfg *ethconfig.Config) {
+	if ctx.IsSet(utils.TrustBtcBlockTestnet3.Name) {
+		cfg.TrustedMissingBtcBlocksTestnet3 = ethconfig.SplitTrustedMissingBtcBlocks(
+			ctx.String(utils.TrustBtcBlockTestnet3.Name))
+	}
+	if len(cfg.TrustedMissingBtcBlocksTestnet3) == 0 {
+		return
+	}
+	if _, err := ethconfig.ParseTrustedMissingBtcBlocksTestnet3(cfg.TrustedMissingBtcBlocksTestnet3, cfg.TBCNetwork); err != nil {
+		utils.Fatalf("--%s: %v", utils.TrustBtcBlockTestnet3.Name, err)
+	}
+	if !cfg.NoPruning || cfg.SyncMode != ethconfig.FullSync {
+		log.Warn(fmt.Sprintf("--%s only takes effect on Hemi testnet while archive syncing (--gcmode=archive --syncmode=full)",
+			utils.TrustBtcBlockTestnet3.Name), "gcmode-archive", cfg.NoPruning, "syncmode", cfg.SyncMode)
+	}
+	log.Warn(fmt.Sprintf("--%s set: Hemi blocks that call no hVM precompiles will be imported even if these "+
+		"Bitcoin testnet3 full blocks are missing from the full TBC node", utils.TrustBtcBlockTestnet3.Name),
+		"hashes", cfg.TrustedMissingBtcBlocksTestnet3)
 }
 
 // constructs the disclaimer text block which will be printed in the logs upon

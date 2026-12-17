@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -507,13 +508,11 @@ func (api *ConsensusAPI) forkchoiceUpdated(update engine.ForkchoiceStateV1, payl
 				}
 			}
 
-			retryNeeded := false
-			for _, hash := range hashesToRequest {
-				alreadyKnown := api.eth.RequestBitcoinBlocksFromPeers(hash)
-				if !alreadyKnown {
-					retryNeeded = true
-				}
-			}
+			retryNeeded := btcHashesNeedRetry(hashesToRequest, api.eth.RequestBitcoinBlocksFromPeers,
+				func(hash common.Hash) bool {
+					slices.Reverse(hash[:])
+					return api.eth.BlockChain().IsTrustedMissingBtcBlock(chainhash.Hash(hash))
+				})
 
 			if retryNeeded {
 				return engine.STATUS_INVALID, engine.GenericServerError.With(errors.New("missing blocks in forkchoiceupdated, will try to fetch"))
