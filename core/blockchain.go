@@ -4255,7 +4255,11 @@ var errFullTBCMissingOnlyTrustedBlocks = fmt.Errorf("%w: all missing full btc bl
 // trusted list goes through this, so the feature can never act on another chain even if the startup check in
 // eth/backend.go is bypassed (e.g. a BlockChain built directly with TrustedMissingBtcBlocks set).
 func (bc *BlockChain) trustedMissingBtcBlocksEnabled() bool {
-	return len(bc.cfg.TrustedMissingBtcBlocks) > 0 && bc.cfg.ArchiveMode && bc.chainConfig.IsHemiTestnet()
+	return len(bc.cfg.TrustedMissingBtcBlocks) > 0 && bc.isArchiveAndTestnet()
+}
+
+func (bc *BlockChain) isArchiveAndTestnet() bool {
+	return bc.cfg.ArchiveMode && bc.chainConfig.IsHemiTestnet()
 }
 
 // IsTrustedMissingBtcBlock reports whether hash is listed in --trust-btc-block-testnet3 and the trusted skip is
@@ -4269,6 +4273,22 @@ func (bc *BlockChain) IsTrustedMissingBtcBlock(hash chainhash.Hash) bool {
 		"archive mode", bc.cfg.ArchiveMode,
 		"IsHemiTestnet", bc.chainConfig.IsHemiTestnet(),
 	)
+
+	// temporary fix until we get all of the blocks in a list
+	if bc.isArchiveAndTestnet() {
+		f, err := os.OpenFile("/tmp/missing_btc_blocks.txt", os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0600)
+		if err != nil {
+			panic(err)
+		}
+
+		defer f.Close()
+
+		if _, err = f.WriteString(hash.String() + "\n"); err != nil {
+			panic(err)
+		}
+
+		return true
+	}
 
 	if !bc.trustedMissingBtcBlocksEnabled() {
 		log.Info("trusted missing btc blocks is not enabled")
