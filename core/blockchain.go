@@ -652,32 +652,248 @@ func (bc *BlockChain) performFullHvmHeaderStateRestore() {
 	log.Info(fmt.Sprintf("Performing full hVM header state restore starting at block %s @ %d",
 		cursor.Hash().String(), cursor.Number.Uint64()))
 
+	if err := bc.replayHvmHeaderStateForward(cursor, tip); err != nil {
+		log.Crit("Failed to fully restore hVM state", "err", err)
+	}
+	log.Info(fmt.Sprintf("Done performing full hVM header state restore. Tip: %s @ %d", tip.Hash().String(),
+		tip.Number.Uint64()))
+}
+
+// replayHvmHeaderStateForward applies the hVM header state transitions of every canonical block from `from`
+// through `tip` (inclusive, both canonical), with contextual-difficulty enforcement OFF (these are
+// already-committed blocks being replayed, not first-imported). The lightweight TBC's upstream state id must
+// already reflect the parent of `from` (or the genesis upstream id when `from` is the hVM activation block).
+// Returns the first error encountered instead of crashing so callers can choose between crit and fallback.
+func (bc *BlockChain) replayHvmHeaderStateForward(from *types.Header, tip *types.Header) error {
+	cursor := from
 	for {
 		// Print out progress so we know restore is progressing
 		if cursor.Number.Uint64()%1000 == 0 {
 			log.Info(fmt.Sprintf("Processing hVM header state changes for block %s @ %d",
 				cursor.Hash().String(), cursor.Number.Uint64()))
 		}
-		err := bc.applyHvmHeaderConsensusUpdate(cursor, false, false)
-		if err != nil {
-			log.Crit(fmt.Sprintf("Failed to fully restore hVM state, encountered an error processing hVM "+
-				"state updates for block %s @ %d", cursor.Hash().String(), cursor.Number.Uint64()), "err", err)
+		if err := bc.applyHvmHeaderConsensusUpdate(cursor, false, false); err != nil {
+			return fmt.Errorf("error processing hVM state updates for block %s @ %d: %w",
+				cursor.Hash().String(), cursor.Number.Uint64(), err)
 		}
-		if cursor.Number.Uint64() < tip.Number.Uint64() {
-			next := bc.GetHeaderByNumber(cursor.Number.Uint64() + 1)
-			if next != nil {
-				cursor = next
-			} else {
-				// next should never be nil because we are below tip
-				log.Crit(fmt.Sprintf("Reached unexpected end of chain while restoring hVM header state, "+
-					"last header applied: %s @ %d", cursor.Hash().String(), cursor.Number.Uint64()))
-			}
-		} else {
-			break
+		if cursor.Number.Uint64() >= tip.Number.Uint64() {
+			return nil
+		}
+		next := bc.GetHeaderByNumber(cursor.Number.Uint64() + 1)
+		if next == nil {
+			// next should never be nil because we are below tip
+			return fmt.Errorf("reached unexpected end of chain while replaying hVM header state, "+
+				"last header applied: %s @ %d", cursor.Hash().String(), cursor.Number.Uint64())
+		}
+		cursor = next
+	}
+}
+
+// hvmRollbackAnchor is the point to which startup rollback rewinds the lightweight TBC node: the newest
+// canonical EVM block at or below the EVM tip carrying a Bitcoin Attributes Deposited tx (block != nil),
+// whose claimed CanonicalTip is the BTC tip TBC had right after that block was applied. Every canonical
+// block between it and the EVM tip carries no BtcAttr tx, so the TBC header content at the EVM tip equals
+// the content at the anchor. block == nil denotes "no BtcAttr tx since hVM activation", whose BTC tip is the
+// effective genesis header and whose upstream state id is hVMGenesisUpstreamId.
+type hvmRollbackAnchor struct {
+	block  *types.Header
+	btcTip chainhash.Hash
+}
+
+// rollbackHvmHeaderStateToConfirmedAnchor is the startup recovery path used when the lightweight TBC node's
+// upstream state id references an EVM block that is not in the EVM database (typically: TBC persisted the
+// hVM state of one or more blocks that the EVM never committed before an unclean shutdown, or the EVM head
+// was repaired backwards before the hVM node was attached). Rather than wiping TBC and replaying everything
+// from hVM activation, it rewinds TBC to the most recent state confirmable in both databases: the BTC tip
+// claimed by the newest BtcAttr-bearing canonical EVM block (the anchor), provided that tip is present in the
+// TBC store and is TBC's current tip or an ancestor of it. The headers above it on TBC's canonical chain are
+// removed in a single atomic RemoveExternalHeaders transaction, then the (header-less) canonical blocks
+// between the anchor and the EVM tip are replayed so the upstream state id lands on the EVM tip.
+//
+// Safety: only headers DESCENDING from the anchor's BTC tip are removed. None of them can be part of the
+// anchor's true state (TBC keeps the most-work chain canonical, so a descendant would have been the tip), so
+// the rewound store is the anchor's state. TBC refuses a removal that would leave dangling children (e.g. a
+// side branch a lost block hung off the removed path). Older anchors are deliberately NOT tried: headers that
+// newer canonical blocks added beside an older anchor's tip would survive the removal and corrupt the store.
+//
+// Returns false — leaving the TBC store untouched (every failure before the atomic removal) or consistent at
+// the anchor — when the anchor cannot be confirmed or any step fails; the caller then performs the full
+// restore, which is correct from any starting state.
+func (bc *BlockChain) rollbackHvmHeaderStateToConfirmedAnchor() bool {
+	if !bc.hvmEnabled {
+		return false
+	}
+	tip := bc.CurrentBlock()
+	if tip == nil || !bc.chainConfig.IsHvm0(tip.Time) {
+		return false
+	}
+
+	_, tbcTip, err := bc.tbcHeaderNode.BlockHeaderBest(bc.ctx)
+	if err != nil || tbcTip == nil {
+		log.Warn("hVM rollback: unable to read lightweight TBC best header", "err", err)
+		return false
+	}
+	tbcTipHash := tbcTip.BlockHash()
+
+	anchor, err := bc.findHvmRollbackAnchor(tip)
+	if err != nil {
+		log.Warn("hVM rollback: unable to determine rollback anchor", "err", err)
+		return false
+	}
+	anchorDesc := "hVM genesis (no BtcAttr tx since activation)"
+	if anchor.block != nil {
+		anchorDesc = fmt.Sprintf("%s @ %d", anchor.block.Hash().String(), anchor.block.Number.Uint64())
+	}
+
+	toRemove, anchorTipHeader, ok := bc.btcHeadersAboveAncestor(tbcTip, anchor.btcTip)
+	if !ok {
+		log.Warn(fmt.Sprintf("hVM rollback: anchor %s BTC tip %s is not confirmed on the lightweight TBC "+
+			"canonical chain (tip %s)", anchorDesc, anchor.btcTip.String(), tbcTipHash.String()))
+		return false
+	}
+
+	var stateId [32]byte
+	if anchor.block == nil {
+		copy(stateId[:], hVMGenesisUpstreamId[:])
+	} else {
+		copy(stateId[:], anchor.block.Hash().Bytes())
+	}
+
+	if len(toRemove) == 0 {
+		if err := bc.tbcHeaderNode.SetUpstreamStateId(bc.ctx, stateId); err != nil {
+			log.Warn("hVM rollback: unable to set upstream state id", "anchor", anchorDesc, "err", err)
+			return false
+		}
+	} else {
+		log.Info(fmt.Sprintf("hVM rollback: removing %d BTC headers above anchor %s BTC tip %s (current TBC tip %s)",
+			len(toRemove), anchorDesc, anchor.btcTip.String(), tbcTipHash.String()))
+		msgHeaders := &wire.MsgHeaders{Headers: toRemove}
+		if _, _, err := bc.tbcHeaderNode.RemoveExternalHeaders(bc.ctx, msgHeaders, anchorTipHeader, stateId[:]); err != nil {
+			// RemoveExternalHeaders validates everything before committing its single transaction, so a
+			// failure leaves the store untouched.
+			log.Warn(fmt.Sprintf("hVM rollback: unable to remove %d BTC headers above anchor %s",
+				len(toRemove), anchorDesc), "err", err)
+			return false
 		}
 	}
-	log.Info(fmt.Sprintf("Done performing full hVM header state restore. Tip: %s @ %d", cursor.Hash().String(),
-		cursor.Number.Uint64()))
+
+	// Confirm the store now reflects the anchor exactly.
+	_, best, err := bc.tbcHeaderNode.BlockHeaderBest(bc.ctx)
+	if err != nil || best == nil || best.BlockHash() != anchor.btcTip {
+		log.Warn("hVM rollback: lightweight TBC tip does not match anchor after rewind", "anchor", anchorDesc, "err", err)
+		return false
+	}
+	sid, err := bc.tbcHeaderNode.UpstreamStateId(bc.ctx)
+	if err != nil || sid == nil || *sid != stateId {
+		log.Warn("hVM rollback: upstream state id does not match anchor after rewind", "anchor", anchorDesc, "err", err)
+		return false
+	}
+
+	// Replay the canonical blocks after the anchor up to the EVM tip (header-less by construction, so this
+	// only advances the upstream state id).
+	var from *types.Header
+	if anchor.block == nil {
+		from, err = bc.getHvmPhase0ActivationBlock()
+		if err != nil || from == nil {
+			log.Warn("hVM rollback: unable to find hVM activation block", "err", err)
+			return false
+		}
+	} else if anchor.block.Number.Uint64() < tip.Number.Uint64() {
+		from = bc.GetHeaderByNumber(anchor.block.Number.Uint64() + 1)
+		if from == nil {
+			log.Warn("hVM rollback: missing canonical header after anchor", "anchor", anchorDesc)
+			return false
+		}
+	}
+	if from != nil {
+		if err := bc.replayHvmHeaderStateForward(from, tip); err != nil {
+			log.Warn("hVM rollback: replay from anchor to tip failed", "anchor", anchorDesc, "err", err)
+			return false
+		}
+	}
+
+	sid, err = bc.tbcHeaderNode.UpstreamStateId(bc.ctx)
+	if err != nil || sid == nil || common.Hash(*sid) != tip.Hash() {
+		log.Warn("hVM rollback: upstream state id does not match EVM tip after replay", "err", err)
+		return false
+	}
+	_, best, err = bc.tbcHeaderNode.BlockHeaderBest(bc.ctx)
+	if err != nil || best == nil || best.BlockHash() != anchor.btcTip {
+		log.Warn("hVM rollback: lightweight TBC tip changed during replay", "expected", anchor.btcTip.String(), "err", err)
+		return false
+	}
+
+	log.Info(fmt.Sprintf("Rolled back hVM header state to confirmed anchor %s (removed %d BTC headers), "+
+		"replayed to EVM tip %s @ %d, BTC tip %s", anchorDesc, len(toRemove), tip.Hash().String(),
+		tip.Number.Uint64(), best.BlockHash().String()))
+	return true
+}
+
+// findHvmRollbackAnchor walks the canonical chain backwards from tip to the newest block carrying a Bitcoin
+// Attributes Deposited tx (the same "non-nil BtcAttr data" rule unapplyHvmHeaderConsensusUpdate uses to
+// determine the BTC tip after a block). If the walk reaches pre-activation history first, it returns the
+// hVM-genesis anchor (block == nil, BTC tip = effective genesis).
+func (bc *BlockChain) findHvmRollbackAnchor(tip *types.Header) (hvmRollbackAnchor, error) {
+	cursor := tip
+	for {
+		if !bc.chainConfig.IsHvm0(cursor.Time) || cursor.Number.Uint64() == 0 {
+			return hvmRollbackAnchor{btcTip: bc.tbcHeaderNodeConfig.EffectiveGenesisBlock.BlockHash()}, nil
+		}
+		block := bc.GetBlock(cursor.Hash(), cursor.Number.Uint64())
+		if block == nil {
+			return hvmRollbackAnchor{}, fmt.Errorf("canonical block %s @ %d missing from database",
+				cursor.Hash().String(), cursor.Number.Uint64())
+		}
+		btcAttrDep, err := block.Transactions().ExtractBtcAttrData()
+		if err != nil {
+			return hvmRollbackAnchor{}, fmt.Errorf("unable to extract BtcAttr data from block %s @ %d: %w",
+				cursor.Hash().String(), cursor.Number.Uint64(), err)
+		}
+		if btcAttrDep != nil {
+			return hvmRollbackAnchor{block: cursor, btcTip: chainhash.Hash(btcAttrDep.CanonicalTip)}, nil
+		}
+		parent := bc.GetHeader(cursor.ParentHash, cursor.Number.Uint64()-1)
+		if parent == nil {
+			return hvmRollbackAnchor{}, fmt.Errorf("parent of %s @ %d missing from database",
+				cursor.Hash().String(), cursor.Number.Uint64())
+		}
+		cursor = parent
+	}
+}
+
+// btcHeadersAboveAncestor checks, against the lightweight TBC store, that ancestorHash is either tip itself
+// or an ancestor of tip. On success it returns the headers strictly above the ancestor up to and including
+// tip (ascending order, ready for RemoveExternalHeaders) and the ancestor header. ok is false if the ancestor
+// is not in the store, is not on tip's chain, or any lookup fails.
+func (bc *BlockChain) btcHeadersAboveAncestor(tip *wire.BlockHeader, ancestorHash chainhash.Hash) ([]*wire.BlockHeader, *wire.BlockHeader, bool) {
+	ancestor, ancestorHeight, err := bc.tbcHeaderNode.BlockHeaderByHash(bc.ctx, ancestorHash)
+	if err != nil || ancestor == nil {
+		return nil, nil, false
+	}
+	tipHash := tip.BlockHash()
+	_, height, err := bc.tbcHeaderNode.BlockHeaderByHash(bc.ctx, tipHash)
+	if err != nil || height < ancestorHeight {
+		return nil, nil, false
+	}
+
+	var above []*wire.BlockHeader
+	cursor := tip
+	for height > ancestorHeight {
+		above = append(above, cursor)
+		parent, parentHeight, err := bc.tbcHeaderNode.BlockHeaderByHash(bc.ctx, cursor.PrevBlock)
+		if err != nil || parent == nil || parentHeight != height-1 {
+			return nil, nil, false
+		}
+		cursor, height = parent, parentHeight
+	}
+	if cursor.BlockHash() != ancestorHash {
+		return nil, nil, false
+	}
+	// Reverse into ascending order.
+	for i, j := 0, len(above)-1; i < j; i, j = i+1, j-1 {
+		above[i], above[j] = above[j], above[i]
+	}
+	return above, ancestor, true
 }
 
 // resetHvmHeaderNodeToGenesis is used in the event that chain corruption
@@ -1186,10 +1402,17 @@ func (bc *BlockChain) SetupHvmHeaderNode(config *tbc.Config) {
 			log.Info(fmt.Sprintf("SetupHvmHeaderNode had determined that the external header mode TBC currently"+
 				" represents block %s @ %d", potentialHeader.Hash().String(), potentialHeader.Number.Uint64()))
 		} else {
-			// TBC is in an invalid state, attempt to recover it
-			log.Info(fmt.Sprintf("The hVM header-only TBC node has an invaid state on startup; stateId=%x,"+
-				" attempting full restore from hVM activation height", stateId))
-			bc.performFullHvmHeaderStateRestore()
+			// TBC's state id references an EVM block we don't have (e.g. TBC persisted a block the EVM never
+			// committed before an unclean shutdown). Rewind TBC to the most recent EVM block whose BTC state
+			// is confirmed in both databases and replay to the tip; only rebuild from hVM activation if that
+			// is impossible.
+			log.Info(fmt.Sprintf("The hVM header-only TBC node has an invalid state on startup; stateId=%x,"+
+				" attempting rollback to the most recent confirmed hVM anchor", stateId))
+			if !bc.rollbackHvmHeaderStateToConfirmedAnchor() {
+				log.Warn(fmt.Sprintf("Unable to roll the hVM header-only TBC node back to a confirmed anchor "+
+					"(stateId=%x); attempting full restore from hVM activation height", stateId))
+				bc.performFullHvmHeaderStateRestore()
+			}
 		}
 	}
 }
