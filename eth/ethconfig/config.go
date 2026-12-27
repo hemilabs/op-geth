@@ -98,6 +98,7 @@ var Defaults = Config{
 	TBCNetwork:           DefaultTBCNetwork,
 	TxSyncDefaultTimeout: 20 * time.Second,
 	TxSyncMaxTimeout:     1 * time.Minute,
+	RangeLimit:           10000,
 }
 
 //go:generate go run github.com/fjl/gencodec -type Config -formats toml -out gen_config.go
@@ -266,6 +267,8 @@ type Config struct {
 
 	InteropMessageRPC       string `toml:",omitempty"`
 	InteropMempoolFiltering bool   `toml:",omitempty"`
+	// RangeLimit restricts the maximum range (end - start) for range queries.
+	RangeLimit uint64
 }
 
 // CreateConsensusEngine creates a consensus engine for the given chain config.
