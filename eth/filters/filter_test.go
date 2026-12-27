@@ -651,5 +651,11 @@ func TestRangeLimit(t *testing.T) {
 		if got := isRangeErr(err); got != tc.wantRangeErr {
 			t.Errorf("%s: wantRangeErr=%v got err=%v", tc.name, tc.wantRangeErr, err)
 		}
+		if tc.wantRangeErr {
+			// Backport of #34647: range-limit rejections are -32602 (invalid params).
+			if re, ok := err.(rpc.Error); !ok || re.ErrorCode() != -32602 {
+				t.Errorf("%s: expected rpc.Error code -32602, got %v", tc.name, err)
+			}
+		}
 	}
 }
