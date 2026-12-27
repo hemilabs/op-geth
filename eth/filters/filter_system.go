@@ -84,6 +84,12 @@ type FilterSystem struct {
 	cfg       *Config
 }
 
+// RangeLimit returns the configured maximum block range (end-begin) for
+// range queries (0 = unlimited).
+func (fs *FilterSystem) RangeLimit() uint64 {
+	return fs.cfg.RangeLimit
+}
+
 // NewFilterSystem creates a filter system.
 func NewFilterSystem(backend Backend, config Config) *FilterSystem {
 	config = config.withDefaults()

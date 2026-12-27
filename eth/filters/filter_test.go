@@ -603,37 +603,53 @@ func TestRangeLogs(t *testing.T) {
 }
 
 func TestRangeLimit(t *testing.T) {
-	db := rawdb.NewMemoryDatabase()
-	backend, sys := newTestFilterSystem(db, Config{})
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(db, Config{})
+		gspec        = &core.Genesis{
+			Config:  params.TestChainConfig,
+			Alloc:   types.GenesisAlloc{},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+	)
 	defer db.Close()
 
-	gspec := &core.Genesis{
-		Config:  params.TestChainConfig,
-		Alloc:   types.GenesisAlloc{},
-		BaseFee: big.NewInt(params.InitialBaseFee),
-	}
-	_, err := gspec.Commit(db, triedb.NewDatabase(db, nil), nil)
-	if err != nil {
+	if _, err := gspec.Commit(db, triedb.NewDatabase(db, nil)); err != nil {
 		t.Fatal(err)
 	}
 	chain, _ := core.GenerateChain(gspec.Config, gspec.ToBlock(), ethash.NewFaker(), db, 10, func(i int, gen *core.BlockGen) {})
 	options := core.DefaultConfig().WithStateScheme(rawdb.HashScheme)
 	options.TxLookupLimit = 0
-	bc, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), options)
+	bc, err := core.NewBlockChain(db, gspec, nil, ethash.NewFaker(), options, nil, nil, t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = bc.InsertChain(chain)
-	if err != nil {
+	if _, err := bc.InsertChain(chain); err != nil {
 		t.Fatal(err)
 	}
 	backend.startFilterMaps(0, false, filtermaps.DefaultParams)
 	defer backend.stopFilterMaps()
 
-	// Set rangeLimit to 5, but request a range of 9 (end - begin = 9, from 0 to 9)
-	filter := sys.NewRangeFilter(0, 9, nil, nil, 5)
-	_, err = filter.Logs(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "exceed maximum block range") {
-		t.Fatalf("expected range limit error, got %v", err)
+	// head is now block 10.
+	isRangeErr := func(err error) bool {
+		return err != nil && strings.Contains(err.Error(), "exceed maximum block range")
+	}
+	for _, tc := range []struct {
+		name         string
+		begin, end   int64
+		limit        uint64
+		wantRangeErr bool
+	}{
+		{"concrete over limit", 0, 9, 5, true},
+		{"concrete under limit", 0, 9, 20, false},
+		{"latest over limit", 0, int64(rpc.LatestBlockNumber), 5, true},    // head(10)-0 = 10 > 5
+		{"latest under limit", 0, int64(rpc.LatestBlockNumber), 20, false}, // head(10)-0 = 10 <= 20
+		{"unlimited", 0, int64(rpc.LatestBlockNumber), 0, false},
+	} {
+		f := sys.NewRangeFilter(tc.begin, tc.end, nil, nil, tc.limit)
+		_, err := f.Logs(context.Background())
+		if got := isRangeErr(err); got != tc.wantRangeErr {
+			t.Errorf("%s: wantRangeErr=%v got err=%v", tc.name, tc.wantRangeErr, err)
+		}
 	}
 }

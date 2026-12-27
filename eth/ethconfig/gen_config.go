@@ -45,7 +45,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		Preimages                                 bool
 		FilterLogCacheSize                        int
 		LogQueryLimit                             int
-		RangeLimit                                uint64 `toml:",omitempty"`
+		RangeLimit                                uint64
 		Miner                                     miner.Config
 		TxPool                                    legacypool.Config
 		BlobPool                                  blobpool.Config
@@ -213,7 +213,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		Preimages                                 *bool
 		FilterLogCacheSize                        *int
 		LogQueryLimit                             *int
-		RangeLimit                                *uint64 `toml:",omitempty"`
+		RangeLimit                                *uint64
 		Miner                                     *miner.Config
 		TxPool                                    *legacypool.Config
 		BlobPool                                  *blobpool.Config

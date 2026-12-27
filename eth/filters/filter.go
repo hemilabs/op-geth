@@ -146,8 +146,19 @@ func (f *Filter) Logs(ctx context.Context) ([]*types.Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	if f.rangeLimit != 0 && (end-begin) > f.rangeLimit {
-		return nil, fmt.Errorf("exceed maximum block range: %d", f.rangeLimit)
+	if f.rangeLimit != 0 {
+		// This fork resolves a "latest" toBlock lazily to math.MaxUint64 (see
+		// resolveSpecial); resolve it to the current head before the span check
+		// so ordinary fromBlock=X..latest queries are not wrongly rejected.
+		effEnd := end
+		if effEnd == math.MaxUint64 {
+			if hdr, _ := f.sys.backend.HeaderByNumber(ctx, rpc.LatestBlockNumber); hdr != nil {
+				effEnd = hdr.Number.Uint64()
+			}
+		}
+		if effEnd >= begin && (effEnd-begin) > f.rangeLimit {
+			return nil, fmt.Errorf("exceed maximum block range: %d", f.rangeLimit)
+		}
 	}
 	return f.rangeLogs(ctx, begin, end)
 }
